@@ -95,6 +95,7 @@
       opioid: !!raw.opioid,
       activeH: num(raw.activeH),            // "still active" flag shown on other opioids
       caution: String(raw.caution || '').trim(),
+      remind: raw.remind !== false,         // include in the in-app reminders
       archived: !!raw.archived
     };
   }
@@ -410,6 +411,98 @@
     return up.length ? up[0] : null;
   }
 
+  /* ---------- reminders ---------- */
+
+  var REMIND_NOW_FOR = 15 * MIN;   // how long a "now" reminder stays up
+
+  /* Reminders that are live at `now`.
+     - A medicine with set times: its next dose, at the time it can really be taken.
+     - An as-needed medicine taken in the last 24 h: the time its gaps and limits next allow a dose.
+     Each is "soon" from `leadMin` minutes before that time, then "now" for 15 minutes.
+     Nothing is produced for a medicine with no gap or limit set: there is no time to work from. */
+  function reminders(config, entries, now, leadMin) {
+    var lead = (num(leadMin) || 0) * MIN, out = [];
+    var past = dosesBefore(entries, now);
+    var ref = past.length ? past[past.length - 1].t : null;
+    var sl = slots(config, entries, now);
+    config.meds.forEach(function (med) {
+      if (med.archived || med.remind === false) return;
+      var target = null, kind = 'can';
+      if (med.times.length) {
+        var s = sl.filter(function (x) { return x.medId === med.id && (x.state === 'upcoming' || x.state === 'due'); })[0];
+        if (s) { target = s.eff; kind = 'due'; }
+      } else if (ref !== null) {
+        var own = lastDose(past, med.id);
+        if (!own || own.t <= now - DAY) return;
+        var r = earliestNext(config, entries, med.id, ref);
+        if (r.known && !r.ready && !r.never) target = r.t;
+      }
+      if (target === null) return;
+      var phase = null;
+      if (now >= target) { if (now <= target + REMIND_NOW_FOR) phase = 'now'; }
+      else if (now >= target - lead) phase = 'soon';
+      if (phase) out.push({ key: med.id + '|' + target + '|' + phase, medId: med.id, t: target, phase: phase, kind: kind });
+    });
+    return out.sort(function (a, b) { return a.t - b.t; });
+  }
+
+  /* ---------- bringing in a log kept elsewhere ---------- */
+
+  // "2026-12-21T03:00" as a time on this device's own clock.
+  function parseWall(str) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(String(str));
+    if (!m) throw new Error('Bad time: ' + str);
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime();
+  }
+
+  function encodeLog(payload) { return b64uEncode(JSON.stringify(payload)); }
+
+  /* payload: { meds: { key: name }, entries: [{ w: wall time, d: { key: qty }, p: pain, b: bowels, n: note }] }
+     Each key is matched to a medicine by id, then by name. A dose whose medicine cannot be
+     matched is not dropped silently: it is written into that row's note and listed in `unmatched`. */
+  function decodeLog(s, config) {
+    var payload = JSON.parse(b64uDecode(s));
+    if (!payload || !Array.isArray(payload.entries) || !payload.entries.length) throw new Error('No entries in link');
+    var names = payload.meds || {}, unmatched = [];
+    function resolve(key) {
+      var byId = findMed(config, key);
+      if (byId) return byId.id;
+      var want = String(names[key] || key).trim().toLowerCase();
+      for (var i = 0; i < config.meds.length; i++) if (config.meds[i].name.trim().toLowerCase() === want) return config.meds[i].id;
+      return null;
+    }
+    var entries = payload.entries.map(function (e, i) {
+      var doses = {}, extra = [];
+      Object.keys(e.d || {}).forEach(function (key) {
+        var id = resolve(key);
+        if (id) doses[id] = (doses[id] || 0) + Number(e.d[key]);
+        else {
+          var label = String(names[key] || key);
+          extra.push(label + ' x' + fmtNum(Number(e.d[key])));
+          if (unmatched.indexOf(label) < 0) unmatched.push(label);
+        }
+      });
+      var note = [e.n || '', extra.length ? 'Not matched to a medicine: ' + extra.join(', ') : ''].filter(Boolean).join(' · ');
+      return normaliseEntry({ id: 'i' + i + '-' + Math.random().toString(36).slice(2, 8), t: parseWall(e.w), doses: doses, pain: e.p, bowels: e.b, note: note });
+    });
+    return { entries: entries.sort(function (a, b) { return a.t - b.t; }), unmatched: unmatched };
+  }
+
+  function sameEntry(a, b) {
+    function d(e) { return JSON.stringify(Object.keys(e.doses).sort().map(function (k) { return [k, e.doses[k]]; })); }
+    return a.t === b.t && d(a) === d(b) && a.pain === b.pain && a.bowels === b.bowels && (a.note || '') === (b.note || '');
+  }
+
+  // Adds incoming rows to a log, skipping any that are already there exactly.
+  function mergeEntries(existing, incoming) {
+    var out = existing.slice(), added = 0, skipped = 0;
+    incoming.forEach(function (e) {
+      if (out.some(function (x) { return sameEntry(x, e); })) skipped++;
+      else { out.push(e); added++; }
+    });
+    return { entries: out, added: added, skipped: skipped };
+  }
+
   /* ---------- sharing ---------- */
 
   function entryText(config, e) {
@@ -503,6 +596,7 @@
     gapRules: gapRules, check: check, entryWarnings: entryWarnings, whenFits: whenFits, earliestNext: earliestNext,
     activeNotes: activeNotes, slots: slots, dueNow: dueNow, nextUp: nextUp,
     entryText: entryText, totalsLines: totalsLines, buildCopyText: buildCopyText,
+    reminders: reminders, parseWall: parseWall, encodeLog: encodeLog, decodeLog: decodeLog, mergeEntries: mergeEntries,
     encodeSetup: encodeSetup, decodeSetup: decodeSetup, parseBackup: parseBackup, makeBackup: makeBackup
   };
 });

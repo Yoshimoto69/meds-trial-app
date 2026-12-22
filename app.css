@@ -53,7 +53,7 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 
 .top {
   position: sticky; top: 0; z-index: 5;
-  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 12px;
   background: var(--head); color: #fff;
   padding: calc(12px + env(safe-area-inset-top)) 16px 12px;
 }
@@ -216,3 +216,23 @@ html[data-theme="dark"] .toast { background: #e9efea; color: #14201a; }
   .sheetbox { animation: rise .16s ease-out; }
   @keyframes rise { from { transform: translateY(24px); } to { transform: none; } }
 }
+
+/* reminder banner, inside the header so it stays in view */
+.alert {
+  flex: 0 0 100%; display: flex; align-items: center; gap: 12px; margin-top: 10px;
+  background: #fff3dc; color: #5a2e00; border-radius: 12px; padding: 10px 12px 10px 14px; font-weight: 700;
+}
+.alert p { margin: 0 0 4px; }
+.alert p:last-child { margin: 0; }
+.alerttext { flex: 1; min-width: 0; }
+.alert button { flex: none; min-height: 48px; padding: 0 18px; border-radius: 10px; border: 2px solid currentColor; background: none; color: inherit; font-weight: 700; }
+@media (prefers-reduced-motion: no-preference) {
+  .alert.flash { animation: flash .7s ease-in-out 6; }
+  @keyframes flash { 0%, 100% { background: #fff3dc; } 50% { background: #ffb020; } }
+}
+
+/* "when did you take it" sheet */
+h3.sub { font-size: 1rem; color: var(--muted); margin: 18px 0 0; }
+.btnrow.chips .btn { flex: 1 1 40%; }
+.sheetbox > .btn.wide { margin-top: 10px; }
+.btnrow.chips + .field { margin-top: 18px; }

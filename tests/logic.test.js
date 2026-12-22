@@ -317,3 +317,67 @@ test('a dose up to 4 h before a set time counts for it', () => {
   const s = L.slots(c, [dose('n', 2, at(4, 30))], at(5)).find((x) => x.t === at(8));
   assert.equal(s.state, 'taken');
 });
+
+test('reminders: as-needed medicine, 30 minutes before it is next allowed, then "now" for 15 minutes', () => {
+  const entries = [dose('pa', 2, at(22, 0, -1)), dose('pb', 2, at(4, 30))];
+  const keys = (now, lead) => L.reminders(config, entries, now, lead === undefined ? 30 : lead).map((r) => r.medId + ' ' + r.phase + ' ' + r.kind);
+  assert.deepEqual(keys(at(9, 59)), []);
+  // Para B's own 6 h gap, and Para A held by the same dose: both at 10:30
+  assert.deepEqual(keys(at(10, 0)), ['pa soon can', 'pb soon can']);
+  assert.equal(L.reminders(config, entries, at(10, 0), 30)[0].t, at(10, 30));
+  assert.deepEqual(keys(at(10, 30)), ['pa now can', 'pb now can']);
+  assert.deepEqual(keys(at(10, 45)), ['pa now can', 'pb now can']);
+  assert.deepEqual(keys(at(10, 46)), []);
+  assert.deepEqual(keys(at(9, 40), 60), ['pa soon can', 'pb soon can']);
+  // A reminder key stays the same while its phase lasts, so it fires once
+  assert.equal(L.reminders(config, entries, at(10, 0), 30)[0].key, L.reminders(config, entries, at(10, 20), 30)[0].key);
+});
+
+test('reminders: only medicines taken in the last 24 h, never one with nothing set, and not when switched off', () => {
+  const entries = [dose('pb', 2, at(4, 30)), dose('lo', 1, at(4, 30))];
+  assert.deepEqual(L.reminders(config, entries, at(10, 5), 30).map((r) => r.medId), ['pb']);
+  const off = L.normaliseConfig(Object.assign({}, config, { meds: config.meds.map((m) => m.id === 'pb' ? Object.assign({}, m, { remind: false }) : m) }));
+  assert.deepEqual(L.reminders(off, entries, at(10, 5), 30), []);
+  assert.deepEqual(L.reminders(config, [], at(10, 5), 30).filter((r) => r.kind === 'can'), []);
+  assert.equal(config.meds[0].remind, true);
+});
+
+test('reminders: a set-time dose, including one that has been moved later', () => {
+  const kinds = (entries, now) => L.reminders(config, entries, now, 30).filter((r) => r.medId === 'ob').map((r) => r.phase + ' ' + r.kind + ' ' + L.fmtTime(r.t));
+  assert.deepEqual(kinds([], at(20, 29)), []);
+  assert.deepEqual(kinds([], at(20, 30)), ['soon due 9:00 pm']);
+  assert.deepEqual(kinds([], at(21, 10)), ['now due 9:00 pm']);
+  assert.deepEqual(kinds([], at(21, 16)), []);
+  // Taken at 9:40 pm last night with a limit of 1 in 24 h: tonight's dose moves to 9:40 pm
+  const late = [dose('ob', 1, at(21, 40, -1))];
+  assert.deepEqual(kinds(late, at(20, 45)), []);
+  assert.deepEqual(kinds(late, at(21, 10)), ['soon due 9:40 pm']);
+});
+
+test('a log kept elsewhere comes in by id or by name, at the right clock time, and nothing is dropped silently', () => {
+  const s = L.encodeLog({
+    meds: { pa: 'Para A', x1: 'opioid a', zz: 'Mystery' },
+    entries: [
+      { w: '2026-03-10T03:00', d: { pa: 2 }, p: 5 },
+      { w: '2026-03-09T20:04', d: { x1: 1 }, n: 'Pain 3-4' },
+      { w: '2026-03-10T04:30', d: { zz: 2 }, b: 4 }
+    ]
+  });
+  assert.match(s, /^[A-Za-z0-9_-]+$/);
+  const got = L.decodeLog(s, config);
+  assert.deepEqual(got.unmatched, ['Mystery']);
+  assert.deepEqual(got.entries.map((e) => [e.t, e.doses, e.pain, e.bowels, e.note]), [
+    [at(20, 4, -1), { oa: 1 }, null, null, 'Pain 3-4'],
+    [at(3, 0), { pa: 2 }, 5, null, ''],
+    [at(4, 30), {}, null, 4, 'Not matched to a medicine: Mystery x2']
+  ]);
+  assert.throws(() => L.decodeLog(L.encodeLog({ entries: [] }), config));
+  assert.throws(() => L.decodeLog(L.encodeLog({ entries: [{ w: 'yesterday', d: {} }] }), config));
+});
+
+test('adding rows to a log skips the ones already there', () => {
+  const a = dose('pa', 2, at(8)), b = dose('pb', 2, at(14));
+  const again = Object.assign({}, a, { id: 'other-id' });
+  const r = L.mergeEntries([a], [again, b]);
+  assert.deepEqual([r.added, r.skipped, r.entries.length], [1, 1, 2]);
+});

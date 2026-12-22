@@ -4,7 +4,7 @@
   'use strict';
   var L = window.MedsLogic;
   var KEY = 'meds.v1';
-  var VERSION = '1.1.0';
+  var VERSION = '1.2.0';
 
   // What a fresh install starts with. Real medicines come from Settings or a setup link.
   var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
@@ -15,7 +15,7 @@
     ['5', 'Type 5: soft blobs'], ['6', 'Type 6: mushy'], ['7', 'Type 7: watery']
   ];
 
-  var S = { config: null, entries: [], undo: [], theme: 'auto', lastBackup: null };
+  var S = { config: null, entries: [], undo: [], theme: 'auto', lastBackup: null, prefs: null };
   var view = 'now';
   var logLimit = 200;
   var storageOk = true;
@@ -39,6 +39,7 @@
         S.entries = (o.entries || []).map(L.normaliseEntry);
         S.undo = Array.isArray(o.undo) ? o.undo : [];
         S.theme = o.theme === 'light' || o.theme === 'dark' ? o.theme : 'auto';
+        S.prefs = normalisePrefs(o.prefs);
         S.lastBackup = o.lastBackup || null;
         return;
       } catch (e) {
@@ -47,10 +48,17 @@
     }
     S.config = L.normaliseConfig(STARTER);
     S.entries = [];
+    S.prefs = normalisePrefs(null);
+  }
+
+  // Reminder choices for this phone. Off until switched on in Settings.
+  function normalisePrefs(p) {
+    p = p || {};
+    return { remind: !!p.remind, lead: L.num(p.lead) || 30, beep: p.beep !== false, wake: !!p.wake };
   }
 
   function save() {
-    var ok = writeStore(JSON.stringify({ v: 1, config: S.config, entries: S.entries, undo: S.undo, theme: S.theme, lastBackup: S.lastBackup }));
+    var ok = writeStore(JSON.stringify({ v: 1, config: S.config, entries: S.entries, undo: S.undo, theme: S.theme, lastBackup: S.lastBackup, prefs: S.prefs }));
     if (!ok && storageOk === false && !save.warned) {
       save.warned = true;
       toast('This browser is not saving data. Open Meds in Chrome.');
@@ -94,14 +102,15 @@
   /* ---------- toast ---------- */
 
   var toastTimer = null;
-  function toast(text, actionLabel, action) {
+  function toast(text, actionLabel, action, secondLabel, secondAction) {
     var t = $('toast');
     t.textContent = '';
     t.appendChild(el('span', { text: text }));
+    if (secondLabel) t.appendChild(el('button', { type: 'button', onclick: function () { hideToast(); secondAction(); } }, secondLabel));
     if (actionLabel) t.appendChild(el('button', { type: 'button', onclick: function () { hideToast(); action(); } }, actionLabel));
     t.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(hideToast, actionLabel ? 9000 : 5000);
+    toastTimer = setTimeout(hideToast, actionLabel ? 10000 : 5000);
   }
   function hideToast() { $('toast').hidden = true; }
 
@@ -110,6 +119,7 @@
   var sheetOpen = false, skipPop = false;
   function openSheet(title, body, buttons) {
     var s = $('sheet');
+    hideToast();                    // a message left on screen must not sit over the sheet's buttons
     s.textContent = '';
     var box = el('div', { class: 'sheetbox', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'sheet-title' },
       el('h2', { id: 'sheet-title', text: title, tabindex: '-1' }), body, buttons ? el('div', { class: 'btnrow' }, buttons) : null);
@@ -165,23 +175,51 @@
     pushUndo({ op: 'add', id: entry.id, label: label });
     save();
     render();
-    toast('Logged ' + label + ' at ' + L.fmtTime(entry.t) + '.', 'Undo', undo);
+    toast('Logged ' + label + ' at ' + L.fmtWhen(entry.t, Date.now()) + '.', 'Undo', undo, 'Change time', function () { editEntry(entry); });
     if (navigator.storage && navigator.storage.persist) { try { navigator.storage.persist(); } catch (e) { /* optional */ } }
   }
 
-  function takeDose(med, qty) {
-    var t = nowMinute();
+  // Logs a dose at time t, after showing any warning that applies at that time.
+  function logDose(med, qty, t) {
     var warnings = L.check(S.config, S.entries, med.id, qty, t);
     function go() {
       var doses = {};
       doses[med.id] = qty;
-      addEntry(L.normaliseEntry({ t: nowMinute(), doses: doses }), doseLabel(med, qty));
+      addEntry(L.normaliseEntry({ t: t, doses: doses }), doseLabel(med, qty));
     }
-    if (!warnings.length) { go(); return; }
+    if (!warnings.length) { closeSheet(); go(); return; }
     openSheet('Check before logging',
-      [el('p', { class: 'big', text: doseLabel(med, qty) }), warnList(warnings),
+      [el('p', { class: 'big', text: doseLabel(med, qty) + ' at ' + L.fmtWhen(t, Date.now()) }), warnList(warnings),
         el('p', { class: 'muted small', text: 'You can still log it. The log will mark this dose.' })],
       [btn("Don't log", 'plain', closeSheet), btn('Log anyway', 'warn', function () { closeSheet(); go(); })]);
+  }
+
+  // Every "Took" button asks when: now, or an earlier time.
+  function takeDose(med, qty) {
+    var now = nowMinute();
+    var warnNow = L.check(S.config, S.entries, med.id, qty, now).length > 0;
+    var when = el('input', { type: 'datetime-local', value: toLocalInput(now), max: toLocalInput(now) });
+    function ago(mins) {
+      return btn(L.fmtDur(mins * L.MIN) + ' ago', 'plain small', function () { logDose(med, qty, nowMinute() - mins * L.MIN); }, L.fmtTime(now - mins * L.MIN));
+    }
+    var problem = el('p', { class: 'flag', role: 'alert' });
+    problem.hidden = true;
+    function refuse(text) { problem.textContent = text; problem.hidden = false; }
+    function atPicked() {
+      var t = new Date(when.value).getTime();
+      if (!isFinite(t)) { refuse('Set the date and time first.'); return; }
+      if (t > Date.now()) { refuse('That time has not happened yet. Pick now or earlier.'); return; }
+      logDose(med, qty, Math.floor(t / L.MIN) * L.MIN);
+    }
+    openSheet('When did you take it?',
+      [el('p', { class: 'big', text: doseLabel(med, qty) }),
+        btn('Took it now', (warnNow ? 'warn ' : '') + 'wide', function () { logDose(med, qty, nowMinute()); }, L.fmtTime(now) + (warnNow ? ' · check first' : '')),
+        el('h3', { class: 'sub', text: 'Took it earlier' }),
+        el('div', { class: 'btnrow chips' }, ago(15), ago(30), ago(60), ago(120)),
+        field('Or pick the time', null, when),
+        problem,
+        btn('Log at this time', 'plain wide', atPicked)],
+      [btn('Cancel', 'plain', closeSheet)]);
   }
 
   function warnList(warnings) {
@@ -572,6 +610,22 @@
       field('Paracetamol limit in 24 hours (mg)', 'One total across every medicine that contains paracetamol. Blank means not set.', para),
       field('Minimum gap between two different opioids (hours)', 'Applies either way round. Blank means not set.', gap)));
 
+    main.appendChild(el('h2', { text: 'Reminders' }));
+    var lead = numInput(S.prefs.lead);
+    lead.addEventListener('change', function () { S.prefs.lead = L.num(lead.value) || 30; lead.value = String(S.prefs.lead); save(); checkReminders(); toast('Saved.'); });
+    function prefCheck(key, label, after) {
+      var box = el('input', { type: 'checkbox', checked: S.prefs[key] });
+      box.addEventListener('change', function () { S.prefs[key] = box.checked; save(); if (after) after(); checkReminders(); });
+      return el('label', { class: 'check' }, box, label);
+    }
+    main.appendChild(el('section', { class: 'card', 'data-card': 'reminders' },
+      prefCheck('remind', 'Flash and buzz when a dose is coming up', unlockAudio),
+      field('How many minutes before', 'It alerts this long before a dose is due or next allowed, and again at the time.', lead),
+      prefCheck('beep', 'Beep as well'),
+      prefCheck('wake', 'Keep the screen on while Meds is open', applyWake),
+      el('div', { class: 'btnrow' }, btn('Test the reminder', 'plain wide', testReminder)),
+      el('p', { class: 'muted small', text: 'Reminders only work while Meds is open on the screen. They cannot sound when the app is closed or the phone is locked. Each medicine can be left out in its own settings.' })));
+
     main.appendChild(el('h2', { text: 'Look' }));
     main.appendChild(el('section', { class: 'card' }, el('div', { class: 'seg', role: 'group', 'aria-label': 'Light or dark' },
       [['auto', 'Match phone'], ['light', 'Light'], ['dark', 'Dark']].map(function (o) {
@@ -610,6 +664,7 @@
     var gap = numInput(m.minGapH), max = numInput(m.maxPer24), para = numInput(m.paraMg), active = numInput(m.activeH);
     var opioid = el('input', { type: 'checkbox', checked: m.opioid });
     var caution = el('input', { type: 'text', value: m.caution, autocomplete: 'off' });
+    var remind = el('input', { type: 'checkbox', checked: m.remind });
     var timesBox = el('div');
     function addTime(v) {
       var input = el('input', { type: 'time', value: v || '', 'aria-label': 'Set time' });
@@ -624,7 +679,7 @@
       var times = Array.prototype.map.call(timesBox.querySelectorAll('input'), function (i) { return i.value; }).filter(Boolean);
       var next = L.normaliseMed({
         id: m.id, name: name.value, strength: strength.value, unit: unit.value, doses: doses.value, times: times,
-        minGapH: gap.value, maxPer24: max.value, paraMg: para.value, opioid: opioid.checked, activeH: active.value, caution: caution.value
+        minGapH: gap.value, maxPer24: max.value, paraMg: para.value, opioid: opioid.checked, activeH: active.value, caution: caution.value, remind: remind.checked
       }, 0);
       if (existing) S.config.meds = S.config.meds.map(function (x) { return x.id === m.id ? next : x; });
       else S.config.meds.push(next);
@@ -656,7 +711,8 @@
         field('Paracetamol in each one (mg)', 'Counts towards the shared paracetamol limit and gap. Blank if none.', para),
         el('label', { class: 'check' }, opioid, 'This is an opioid'),
         field('Stays active for (hours)', 'Your other opioids wait this long after it, and show "still active". Blank means no wait.', active),
-        field('Caution note', 'Shown on the card and before each dose is logged.', caution)],
+        field('Caution note', 'Shown on the card and before each dose is logged.', caution),
+        el('label', { class: 'check' }, remind, 'Include in reminders')],
       [btn('Cancel', 'plain', closeSheet), existing ? btn('Remove', 'danger', onDelete) : null, btn('Save', '', onSave)]);
   }
 
@@ -705,6 +761,132 @@
       })]);
   }
 
+  // A log kept elsewhere (for example a paper sheet) arrives the same way, after the #.
+  function checkLogLink() {
+    var m = /^#log=([A-Za-z0-9_-]+)$/.exec(location.hash || '');
+    if (!m) return;
+    var data;
+    try { data = L.decodeLog(m[1], S.config); } catch (e) { clearHash(); toast('That log link is not valid.'); return; }
+    clearHash();
+    var n = data.entries.length;
+    var list = el('ul', { class: 'totals' }, data.entries.map(function (e) {
+      return el('li', null, el('span', null, el('strong', { text: L.fmtDay(e.t) + ', ' + L.fmtTime(e.t) }),
+        el('div', { class: 'small', text: L.entryText(S.config, e) || '(nothing recorded)' })));
+    }));
+    openSheet('Bring these ' + n + ' entries into your log?',
+      [el('p', { class: 'muted small', text: 'Check them against your own record first. You can edit any row afterwards in the Log.' }),
+        data.unmatched.length ? el('p', { class: 'flag', text: 'No medicine in Settings matches: ' + data.unmatched.join(', ') + '. Those doses are kept in the row\'s note only and do not count towards totals.' }) : null,
+        list,
+        el('p', { class: 'small', text: 'Your log has ' + S.entries.length + (S.entries.length === 1 ? ' entry' : ' entries') + ' now.' }),
+        btn('Replace my log with these', 'warn wide', function () {
+          closeSheet();
+          replaceAll(S.config, data.entries, 'replacing the log');
+          setView('now');
+          toast('Log replaced with ' + n + ' entries.', 'Undo', undo);
+        }),
+        btn('Add these to my log', 'plain wide', function () {
+          var r = L.mergeEntries(S.entries, data.entries);
+          closeSheet();
+          replaceAll(S.config, r.entries, 'adding ' + r.added + ' entries');
+          setView('now');
+          toast('Added ' + r.added + (r.skipped ? ', skipped ' + r.skipped + ' already there' : '') + '.', 'Undo', undo);
+        })],
+      [btn('Cancel', 'plain', closeSheet)]);
+  }
+
+  function checkLinks() { checkSetupLink(); checkLogLink(); }
+
+  /* ---------- reminders: a flash, a beep and a buzz while the app is open ---------- */
+
+  var fired = {}, dismissed = {}, audio = null, wakeLock = null;
+
+  // Browsers only allow sound after a tap, so the first tap anywhere readies it.
+  function unlockAudio() {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!audio && AC) audio = new AC();
+      if (audio && audio.state === 'suspended') audio.resume();
+    } catch (e) { /* no sound on this device */ }
+  }
+  document.addEventListener('pointerdown', unlockAudio, { passive: true });
+
+  function beep() {
+    if (!audio || audio.state !== 'running') return false;
+    var t0 = audio.currentTime;
+    [0, 0.28, 0.56].forEach(function (dt) {
+      var osc = audio.createOscillator(), gain = audio.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.0001, t0 + dt);
+      gain.gain.exponentialRampToValueAtTime(0.5, t0 + dt + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 0.22);
+      osc.connect(gain);
+      gain.connect(audio.destination);
+      osc.start(t0 + dt);
+      osc.stop(t0 + dt + 0.24);
+    });
+    return true;
+  }
+  function buzz() { try { if (navigator.vibrate) navigator.vibrate([250, 120, 250]); } catch (e) { /* optional */ } }
+
+  function reminderLines(items, now) {
+    var groups = {}, order = [];
+    items.forEach(function (r) {
+      var k = r.t + '|' + r.phase + '|' + r.kind;
+      if (!groups[k]) { groups[k] = { r: r, names: [] }; order.push(k); }
+      var med = L.findMed(S.config, r.medId);
+      if (med) groups[k].names.push(L.medLabel(med));
+    });
+    return order.map(function (k) {
+      var r = groups[k].r, lead;
+      if (r.phase === 'now') lead = r.kind === 'due' ? 'Due now' : 'Can be taken now';
+      else lead = (r.kind === 'due' ? 'Due ' : 'Can be taken from ') + L.fmtWhen(r.t, now) + ' (in ' + L.fmtDur(r.t - now) + ')';
+      return lead + ': ' + groups[k].names.join(', ');
+    });
+  }
+
+  function showAlert(lines, keys, alertNow) {
+    var box = $('alert');
+    box.textContent = '';
+    box.appendChild(el('div', { class: 'alerttext' }, lines.map(function (l) { return el('p', { text: l }); })));
+    box.appendChild(el('button', { type: 'button', onclick: function () { keys.forEach(function (k) { dismissed[k] = true; }); box.hidden = true; } }, 'OK'));
+    box.hidden = false;
+    if (alertNow) {
+      box.classList.remove('flash');
+      void box.offsetWidth;          // restart the flash
+      box.classList.add('flash');
+      if (S.prefs.beep) beep();
+      buzz();
+    }
+  }
+
+  function checkReminders() {
+    var box = $('alert');
+    if (box.getAttribute('data-test')) return;
+    if (!S.prefs.remind) { box.hidden = true; return; }
+    var now = Date.now();
+    var items = L.reminders(S.config, S.entries, now, S.prefs.lead).filter(function (r) { return !dismissed[r.key]; });
+    if (!items.length) { box.hidden = true; return; }
+    var fresh = items.filter(function (r) { return !fired[r.key]; });
+    fresh.forEach(function (r) { fired[r.key] = true; });
+    showAlert(reminderLines(items, now), items.map(function (r) { return r.key; }), fresh.length > 0);
+  }
+
+  function testReminder() {
+    var box = $('alert');
+    unlockAudio();
+    box.setAttribute('data-test', '1');
+    showAlert(['Test reminder: this is how it looks.'], [], true);
+    setTimeout(function () { box.removeAttribute('data-test'); checkReminders(); }, 6000);
+    toast(S.prefs.beep ? 'If you heard nothing, turn up the media volume.' : 'Beep is switched off.');
+  }
+
+  function applyWake() {
+    if (!S.prefs.wake) { if (wakeLock) { try { wakeLock.release(); } catch (e) { /* gone already */ } wakeLock = null; } return; }
+    if (!navigator.wakeLock || document.hidden) return;
+    navigator.wakeLock.request('screen').then(function (l) { wakeLock = l; }, function () { /* phone said no, e.g. battery saver */ });
+  }
+
   /* ---------- frame ---------- */
 
   function applyTheme() {
@@ -726,6 +908,7 @@
     else if (view === 'settings') renderSettings(main);
     else renderNow(main);
     renderClock();
+    checkReminders();
     Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function (b) {
       if (b.getAttribute('data-view') === view) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
@@ -745,10 +928,12 @@
   // Keep "due now" and "earliest next" current while the app sits open.
   setInterval(function () {
     if (document.hidden) return;
-    if (view === 'now' && !sheetOpen) render(); else renderClock();
+    if (view === 'now' && !sheetOpen) render(); else { renderClock(); checkReminders(); }
   }, 20000);
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && !sheetOpen) { if (view !== 'settings') render(); else renderClock(); }
+    if (document.hidden) return;
+    applyWake();
+    if (!sheetOpen && view !== 'settings') render(); else { renderClock(); checkReminders(); }
   });
   if (window.matchMedia) {
     var mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -758,10 +943,26 @@
   load();
   applyTheme();
   render();
-  checkSetupLink();
-  window.addEventListener('hashchange', checkSetupLink);
+  applyWake();
+  // If Meds is open twice (the installed app and a browser tab, say), follow what the other one saved
+  // rather than writing an old copy back over it.
+  window.addEventListener('storage', function (e) {
+    if (e.key !== KEY) return;
+    load();
+    applyTheme();
+    if (!sheetOpen) render();
+  });
+  checkLinks();
+  window.addEventListener('hashchange', checkLinks);
 
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    // When a new version has been fetched, show it straight away instead of on the launch after next.
+    var hadWorker = !!navigator.serviceWorker.controller, reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (!hadWorker || reloaded || sheetOpen) return;
+      reloaded = true;
+      location.reload();
+    });
     navigator.serviceWorker.register('sw.js').catch(function () { /* offline use needs this; the app still works online */ });
   }
 })();

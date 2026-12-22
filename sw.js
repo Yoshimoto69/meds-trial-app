@@ -1,6 +1,6 @@
 /* Meds service worker: keeps a copy of the app files on the device so it opens offline.
    It only ever fetches the app's own files. Change CACHE on every release so phones pick up the new files. */
-var CACHE = 'meds-1.1.0';
+var CACHE = 'meds-1.2.0';
 var FILES = ['./', 'index.html', 'app.css', 'logic.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png'];
 
