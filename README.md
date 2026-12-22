@@ -4,7 +4,7 @@ A private medication log that installs on a phone as a web app.
 
 - Opens on the dose that is due now. Each "Took it" button asks when: now, a quick "15 min ago" style choice, or a picked time.
 - Rolling 24-hour totals, a shared paracetamol limit, minimum gaps and the earliest next time for each medicine.
-- A dose that is too soon or over a limit gets a red, flashing stop screen with an alarm. It can still be logged, but only after typing a code: the one shown, or your own from Settings.
+- A dose that is too soon or over a limit gets a red, flashing stop screen with an alarm. It can still be logged, but only after choosing a reason, ticking that the rule is understood and typing a code: the one shown, or your own from Settings. The reason is written in that dose's note.
 - Log with a column per medicine plus bowels, pain and notes. Edit, delete and undo.
 - "Copy last 3 days", and backup and restore to a file.
 - Optional reminders: a flash, a beep and a buzz shortly before a dose is due or next allowed. They only work while the app is open on the screen; with no server, nothing can sound when it is closed.

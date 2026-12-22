@@ -257,3 +257,6 @@ html[data-theme="dark"] .sheetbox.stop .warnlist li { background: #4a1512; color
   @keyframes stopflash { 0%, 100% { background: #c4161c; color: #fff; } 50% { background: #fff; color: #c4161c; } }
   @keyframes stopedge { 0%, 100% { border-top-color: #c4161c; } 50% { border-top-color: #ffb4ae; } }
 }
+.sheetbox.stop .field { margin-top: 8px; }
+.sheetbox.stop label.check { margin: 10px 0 6px; }
+.codeline { margin: 6px 0; }

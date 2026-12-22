@@ -4,7 +4,7 @@
   'use strict';
   var L = window.MedsLogic;
   var KEY = 'meds.v1';
-  var VERSION = '1.3.0';
+  var VERSION = '1.4.0';
 
   // What a fresh install starts with. Real medicines come from Settings or a setup link.
   var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
@@ -186,10 +186,10 @@
   // Logs a dose at time t, after showing any warning that applies at that time.
   function logDose(med, qty, t) {
     var warnings = L.check(S.config, S.entries, med.id, qty, t);
-    function go() {
+    function go(note) {
       var doses = {};
       doses[med.id] = qty;
-      addEntry(L.normaliseEntry({ t: t, doses: doses }), doseLabel(med, qty));
+      addEntry(L.normaliseEntry({ t: t, doses: doses, note: note || '' }), doseLabel(med, qty));
     }
     if (!warnings.length) { closeSheet(); go(); return; }
     var breach = warnings.some(function (w) { return w.code !== 'caution'; });
@@ -200,27 +200,44 @@
       [btn("Don't log", 'plain', closeSheet), btn('Log anyway', 'warn', function () { closeSheet(); go(); })]);
   }
 
+  var OVERRIDE_REASONS = ['I was advised to take it', 'I have already taken it', 'I am correcting the log'];
+
   /* A dose that is too soon or over a limit gets a red, flashing stop screen with an alarm.
      It can still be logged, but only after typing a code: the one shown, or your own from Settings. */
   function stopSheet(med, qty, t, warnings, go) {
     var own = S.prefs.code, code = own || String(1000 + Math.floor(Math.random() * 9000));
     var input = el('input', { type: 'text', inputmode: 'numeric', autocomplete: 'off', maxlength: '8', 'aria-label': 'Code' });
-    var wrong = el('p', { class: 'flag', role: 'alert', text: 'That is not the code.' });
+    var reason = el('select', { 'aria-label': 'Reason' }, el('option', { value: '', text: 'Choose a reason' }),
+      OVERRIDE_REASONS.map(function (r) { return el('option', { value: r, text: r }); }));
+    var agree = el('input', { type: 'checkbox' });
+    var wrong = el('p', { class: 'flag', role: 'alert' });
     wrong.hidden = true;
+    function ready() { return input.value.trim() === code && reason.value && agree.checked; }
     function finish() {
-      if (input.value.trim() !== code) { wrong.hidden = false; return; }
+      if (!ready()) {
+        wrong.textContent = input.value.trim() !== code ? 'That is not the code.' : 'Choose a reason and tick the box first.';
+        wrong.hidden = false;
+        return;
+      }
       closeSheet();
-      go();
+      go('Logged past a warning: ' + reason.value);
     }
     var logBtn = btn('Log anyway', 'danger', finish);
     logBtn.disabled = true;
-    input.addEventListener('input', function () { wrong.hidden = true; logBtn.disabled = input.value.trim() !== code; });
+    function refresh() { wrong.hidden = true; logBtn.disabled = !ready(); }
+    input.addEventListener('input', refresh);
+    reason.addEventListener('change', refresh);
+    agree.addEventListener('change', refresh);
     openSheet('Stop. Not yet.',
       [el('div', { class: 'stopbar', text: 'STOP' }),
         el('p', { class: 'big', text: doseLabel(med, qty) + ' at ' + L.fmtWhen(t, Date.now()) }), warnList(warnings),
-        el('p', { class: 'small' }, own ? 'To log it anyway, enter your code.'
-          : ['To log it anyway, type this code: ', el('strong', { class: 'code', 'data-code': code, text: code })]),
-        input, wrong],
+        el('h3', { class: 'sub', text: 'To log it anyway' }),
+        field('1. Why?', null, reason),
+        el('label', { class: 'check' }, agree, '2. I understand this breaks the rule shown above'),
+        el('p', { class: 'small codeline' }, own ? '3. Enter your code.'
+          : ['3. Type this code: ', el('strong', { class: 'code', 'data-code': code, text: code })]),
+        input, wrong,
+        el('p', { class: 'muted small', text: 'The reason is written in this dose\'s note in the log.' })],
       [btn("Don't log", '', closeSheet), logBtn]);
     $('sheet').firstChild.classList.add('stop');
     if (S.prefs.alarmSound) siren();
@@ -668,7 +685,7 @@
       toast(S.prefs.code ? 'Code saved.' : 'No code of your own: the alarm will show one to type.');
     });
     main.appendChild(el('section', { class: 'card', 'data-card': 'alarm' },
-      prefCheck('alarm', 'Red alarm and a code before logging a dose that is too soon or over a limit'),
+      prefCheck('alarm', 'Red alarm, a reason and a code before logging a dose that is too soon or over a limit'),
       prefCheck('alarmSound', 'Sound the alarm'),
       field('Your own code (numbers, optional)', 'Blank: the alarm shows a 4-digit code to type. With your own code set, it is not shown. It is a speed bump, not a lock: anyone holding the phone can read or change it here.', code),
       el('p', { class: 'muted small', text: 'With the alarm off, the same doses get the plain amber "Check before logging" screen.' })));
