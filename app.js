@@ -4,7 +4,7 @@
   'use strict';
   var L = window.MedsLogic;
   var KEY = 'meds.v1';
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
 
   // What a fresh install starts with. Real medicines come from Settings or a setup link.
   var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
@@ -213,17 +213,17 @@
       el('div', { class: 'cardhead' }, el('h3', { text: L.medLabel(med) }), el('span', { class: 'chip', text: chipText })));
 
     if (slot) {
-      var late = now - slot.t;
+      var late = now - slot.eff, moved = slot.eff > slot.t ? ' (moved from ' + L.fmtTime(slot.t) + ')' : '';
       card.appendChild(el('p', { class: 'dueline' + (slot.state === 'overdue' ? ' over' : '') },
-        slot.state === 'overdue' ? 'Overdue: was due ' + L.fmtWhen(slot.t, now) + ' (' + L.fmtDur(late) + ' ago)'
-          : late > 0 ? 'Due now: ' + L.fmtTime(slot.t) + ' (' + L.fmtDur(late) + ' ago)'
-            : 'Due ' + L.fmtTime(slot.t) + (late < 0 ? ' (in ' + L.fmtDur(-late) + ')' : '')));
+        slot.state === 'overdue' ? 'Overdue: was due ' + L.fmtWhen(slot.eff, now) + moved + ' (' + L.fmtDur(late) + ' ago)'
+          : late > 0 ? 'Due now: ' + L.fmtTime(slot.eff) + moved + ' (' + L.fmtDur(late) + ' ago)'
+            : 'Due ' + L.fmtTime(slot.eff) + moved + (late < 0 ? ' (in ' + L.fmtDur(-late) + ')' : '')));
     } else if (med.times.length) {
       var today = allSlots.filter(function (s) { return s.medId === med.id && s.state === 'taken' && s.t > now - 12 * L.H; }).pop();
       var up = allSlots.filter(function (s) { return s.medId === med.id && s.state === 'upcoming'; })[0];
       var bits = [];
       if (today) bits.push('Taken ' + L.fmtWhen(today.dose.t, now) + '.');
-      if (up) bits.push('Next due ' + L.fmtWhen(up.t, now) + '.');
+      if (up) bits.push('Next due ' + L.fmtWhen(up.eff, now) + (up.eff > up.t ? ' (moved from ' + L.fmtTime(up.t) + ')' : '') + '.');
       if (bits.length) card.appendChild(el('p', { class: 'muted', text: bits.join(' ') }));
     }
     if (med.caution) card.appendChild(el('p', { class: 'flag', text: med.caution }));
@@ -296,7 +296,7 @@
         var upMed = up ? L.findMed(S.config, up.medId) : null;
         main.appendChild(el('section', { class: 'card quiet', 'data-card': 'nothing-due' },
           el('p', null, el('strong', { text: 'Nothing due right now.' })),
-          upMed ? el('p', { text: 'Next: ' + L.medLabel(upMed) + ', ' + L.fmtWhen(up.t, now) + '.' }) : null));
+          upMed ? el('p', { text: 'Next: ' + L.medLabel(upMed) + ', ' + L.fmtWhen(up.eff, now) + '.' }) : null));
       }
     }
 
@@ -655,7 +655,7 @@
         field('Limit in 24 hours (' + m.unit + 's)', 'Blank means not set.', max),
         field('Paracetamol in each one (mg)', 'Counts towards the shared paracetamol limit and gap. Blank if none.', para),
         el('label', { class: 'check' }, opioid, 'This is an opioid'),
-        field('Stays active for (hours)', 'Shows "still active" on your other opioids for this long. Blank to hide.', active),
+        field('Stays active for (hours)', 'Your other opioids wait this long after it, and show "still active". Blank means no wait.', active),
         field('Caution note', 'Shown on the card and before each dose is logged.', caution)],
       [btn('Cancel', 'plain', closeSheet), existing ? btn('Remove', 'danger', onDelete) : null, btn('Save', '', onSave)]);
   }

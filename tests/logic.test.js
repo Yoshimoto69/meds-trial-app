@@ -85,12 +85,12 @@ test('paracetamol gap with one gap not set uses the one that is set; none set me
   assert.deepEqual(L.check(c, [dose('b', 1, at(8))], 'c', 1, at(8, 5)), []);
 });
 
-test('opioid gap applies both ways round and is not applied when not set', () => {
+test('opioid gap: others wait for the active time one way, the shared gap the other way', () => {
   let entries = [dose('ob', 1, at(21))];
-  let w = L.check(config, entries, 'oa', 1, at(22, 59));
+  let w = L.check(config, entries, 'oa', 1, at(4, 59, 1));
   assert.deepEqual(codes(w), ['opioid-gap']);
-  assert.equal(w[0].until, at(23));
-  assert.deepEqual(L.check(config, entries, 'oa', 1, at(23)), []);
+  assert.equal(w[0].until, at(5, 0, 1));
+  assert.deepEqual(L.check(config, entries, 'oa', 1, at(5, 0, 1)), []);
   entries = [dose('oa', 1, at(20))];
   assert.deepEqual(codes(L.check(config, entries, 'ob', 1, at(21))), ['opioid-gap']);
   assert.deepEqual(L.check(config, entries, 'ob', 1, at(22)), []);
@@ -159,7 +159,7 @@ test('earliest next: from another paracetamol brand', () => {
 
 test('earliest next: from another opioid', () => {
   const r = L.earliestNext(config, [dose('ob', 1, at(21))], 'oa', at(21, 10));
-  assert.equal(r.t, at(23));
+  assert.equal(r.t, at(5, 0, 1));
   assert.equal(r.reason, 'opioid');
 });
 
@@ -183,8 +183,8 @@ test('earliest next: from the shared paracetamol limit', () => {
 test('earliest next: takes the latest of every rule that applies', () => {
   const entries = [dose('oa', 1, at(20, 30)), dose('ob', 1, at(21))];
   const r = L.earliestNext(config, entries, 'oa', at(21, 5));
-  assert.equal(r.t, at(23, 30));
-  assert.equal(r.reason, 'own');
+  assert.equal(r.t, at(5, 0, 1));
+  assert.equal(r.reason, 'opioid');
 });
 
 test('earliest next: a dose bigger than the limit is flagged as never fitting', () => {
@@ -296,4 +296,24 @@ test('formatting', () => {
   assert.equal(L.fmtQty(1), '1 tablet');
   assert.equal(L.fmtQty(2), '2 tablets');
   assert.equal(L.fmtWhen(at(21, 0, -1), at(8)), 'yesterday 9:00 pm');
+});
+
+test('a set time moves later when an earlier dose holds it back, and is not due until then', () => {
+  const c = L.normaliseConfig({ paraLimitMg: 4000, meds: [
+    { id: 'pa', name: 'Para A', doses: [1, 2], times: ['08:00', '14:00'], minGapH: 4, paraMg: 500 },
+    { id: 'pb', name: 'Para B', doses: [2], minGapH: 6, paraMg: 650 }] });
+  const entries = [dose('pb', 2, at(4, 30))];
+  const slot = (now) => L.slots(c, entries, now).find((s) => s.t === at(8));
+  assert.equal(slot(at(5)).eff, at(10, 30));
+  assert.equal(slot(at(5)).state, 'upcoming');
+  assert.equal(slot(at(8, 10)).state, 'upcoming');
+  assert.equal(slot(at(10, 30)).state, 'due');
+  assert.equal(slot(at(11, 31)).state, 'overdue');
+  assert.equal(L.slots(c, [], at(8)).find((s) => s.t === at(8)).eff, at(8));
+});
+
+test('a dose up to 4 h before a set time counts for it', () => {
+  const c = L.normaliseConfig({ meds: [{ id: 'n', name: 'N', doses: [2], times: ['08:00', '14:00', '20:00'], minGapH: 4 }] });
+  const s = L.slots(c, [dose('n', 2, at(4, 30))], at(5)).find((x) => x.t === at(8));
+  assert.equal(s.state, 'taken');
 });

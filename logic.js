@@ -8,7 +8,7 @@
 
   var MIN = 60000, H = 3600000, DAY = 24 * H;
   // How scheduled doses behave around their set time.
-  var SLOT = { dueBefore: 30 * MIN, overdueAfter: 60 * MIN, matchBefore: 3 * H, matchAfter: 6 * H };
+  var SLOT = { dueBefore: 30 * MIN, overdueAfter: 60 * MIN, matchBefore: 4 * H, matchAfter: 6 * H };
   var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -202,7 +202,8 @@
      - Its own minimum gap.
      - Paracetamol products share their gap: after any paracetamol product, wait the
        longer of that product's gap and this product's gap.
-     - Opioids: the shared opioid gap applies between two different opioids, either way round. */
+     - Opioids: the shared opioid gap applies between two different opioids, either way round.
+       An opioid with a "stays active" time also makes the others wait that long after it (one way only). */
   function gapRules(config, med) {
     var rules = [];
     if (med.paraMg) {
@@ -214,9 +215,11 @@
     } else if (med.minGapH !== null) {
       rules.push({ from: med, gapH: med.minGapH, kind: 'own' });
     }
-    if (med.opioid && config.opioidGapH !== null) {
+    if (med.opioid) {
       config.meds.forEach(function (m) {
-        if (m.opioid && m.id !== med.id) rules.push({ from: m, gapH: config.opioidGapH, kind: 'opioid' });
+        if (!m.opioid || m.id === med.id) return;
+        var g = maxSet(config.opioidGapH, m.activeH);
+        if (g !== null) rules.push({ from: m, gapH: g, kind: 'opioid' });
       });
     }
     return rules;
@@ -237,8 +240,8 @@
       if (T >= until) return;
       var ago = fmtDur(T - last.t), at = fmtWhen(last.t, T), gap = fmtNum(r.gapH) + ' h', text;
       if (r.kind === 'opioid') {
-        text = 'Only ' + ago + ' since ' + medLabel(r.from) + ' (' + at + '). Keep at least ' + gap +
-          ' between opioids. Earliest: ' + fmtWhen(until, T) + '.';
+        text = 'Only ' + ago + ' since ' + medLabel(r.from) + ' (' + at + '). Wait at least ' + gap +
+          ' after it. Earliest: ' + fmtWhen(until, T) + '.';
       } else if (r.kind === 'para') {
         text = 'Too soon: ' + medLabel(r.from) + ' also contains paracetamol and was taken ' + ago + ' ago (' + at +
           '). Minimum gap ' + gap + '. Earliest: ' + fmtWhen(until, T) + '.';
@@ -344,13 +347,21 @@
 
   /* ---------- scheduled doses ---------- */
 
+  // The set time S, or the later time that the gaps and limits allow, judged at time T.
+  function heldUntil(config, entries, medId, T, S) {
+    var r = earliestNext(config, entries, medId, T);
+    return r.known && !r.ready && !r.never ? Math.max(S, r.t) : S;
+  }
+
   function slotTime(now, offsetDays, hhmm) {
     var d = new Date(now), p = hhmm.split(':');
     return new Date(d.getFullYear(), d.getMonth(), d.getDate() + offsetDays, +p[0], +p[1]).getTime();
   }
 
   /* Yesterday's, today's and tomorrow's set times with a state each:
-     taken, upcoming, due (30 min before to 60 min after), overdue (to 6 h after), missed. */
+     taken, upcoming, due (30 min before to 60 min after), overdue (to 6 h after), missed.
+     `eff` is when the dose can really be taken: the set time, or later if a gap or a limit
+     from the doses already logged holds it back. A held dose is upcoming, not due. */
   function slots(config, entries, now) {
     var doses = flatDoses(entries), out = [];
     config.meds.forEach(function (med) {
@@ -372,16 +383,22 @@
         if (bestI >= 0) taken[bestI] = d;
       });
       occ.forEach(function (S, i) {
-        var state;
+        var state, eff = S;
         if (taken[i]) state = 'taken';
-        else if (now < S - SLOT.dueBefore) state = 'upcoming';
-        else if (now <= S + SLOT.overdueAfter) state = 'due';
-        else if (now <= S + SLOT.matchAfter) state = 'overdue';
-        else state = 'missed';
-        out.push({ medId: med.id, t: S, state: state, dose: taken[i] || null });
+        else if (now > S + SLOT.matchAfter) state = 'missed';
+        else {
+          eff = heldUntil(config, entries, med.id, S, S);
+          if (now < S - SLOT.dueBefore) state = 'upcoming';
+          else {
+            var hold = heldUntil(config, entries, med.id, now, S);
+            if (hold > now && hold > S) { state = 'upcoming'; eff = hold; }
+            else state = now <= eff + SLOT.overdueAfter ? 'due' : 'overdue';
+          }
+        }
+        out.push({ medId: med.id, t: S, eff: eff, state: state, dose: taken[i] || null });
       });
     });
-    return out.sort(function (a, b) { return a.t - b.t; });
+    return out.sort(function (a, b) { return a.eff - b.eff || a.t - b.t; });
   }
 
   function dueNow(config, entries, now) {
