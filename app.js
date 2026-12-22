@@ -4,7 +4,7 @@
   'use strict';
   var L = window.MedsLogic;
   var KEY = 'meds.v1';
-  var VERSION = '1.2.0';
+  var VERSION = '1.3.0';
 
   // What a fresh install starts with. Real medicines come from Settings or a setup link.
   var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
@@ -51,10 +51,14 @@
     S.prefs = normalisePrefs(null);
   }
 
-  // Reminder choices for this phone. Off until switched on in Settings.
+  // Reminder and alarm choices for this phone. Reminders are off until switched on in Settings.
   function normalisePrefs(p) {
     p = p || {};
-    return { remind: !!p.remind, lead: L.num(p.lead) || 30, beep: p.beep !== false, wake: !!p.wake };
+    return {
+      remind: !!p.remind, lead: L.num(p.lead) || 30, beep: p.beep !== false, wake: !!p.wake,
+      // The stop screen for a dose that breaks a gap or a limit: on unless switched off.
+      alarm: p.alarm !== false, alarmSound: p.alarmSound !== false, code: String(p.code || '').replace(/\D/g, '').slice(0, 8)
+    };
   }
 
   function save() {
@@ -188,10 +192,39 @@
       addEntry(L.normaliseEntry({ t: t, doses: doses }), doseLabel(med, qty));
     }
     if (!warnings.length) { closeSheet(); go(); return; }
+    var breach = warnings.some(function (w) { return w.code !== 'caution'; });
+    if (breach && S.prefs.alarm) { stopSheet(med, qty, t, warnings, go); return; }
     openSheet('Check before logging',
       [el('p', { class: 'big', text: doseLabel(med, qty) + ' at ' + L.fmtWhen(t, Date.now()) }), warnList(warnings),
         el('p', { class: 'muted small', text: 'You can still log it. The log will mark this dose.' })],
       [btn("Don't log", 'plain', closeSheet), btn('Log anyway', 'warn', function () { closeSheet(); go(); })]);
+  }
+
+  /* A dose that is too soon or over a limit gets a red, flashing stop screen with an alarm.
+     It can still be logged, but only after typing a code: the one shown, or your own from Settings. */
+  function stopSheet(med, qty, t, warnings, go) {
+    var own = S.prefs.code, code = own || String(1000 + Math.floor(Math.random() * 9000));
+    var input = el('input', { type: 'text', inputmode: 'numeric', autocomplete: 'off', maxlength: '8', 'aria-label': 'Code' });
+    var wrong = el('p', { class: 'flag', role: 'alert', text: 'That is not the code.' });
+    wrong.hidden = true;
+    function finish() {
+      if (input.value.trim() !== code) { wrong.hidden = false; return; }
+      closeSheet();
+      go();
+    }
+    var logBtn = btn('Log anyway', 'danger', finish);
+    logBtn.disabled = true;
+    input.addEventListener('input', function () { wrong.hidden = true; logBtn.disabled = input.value.trim() !== code; });
+    openSheet('Stop. Not yet.',
+      [el('div', { class: 'stopbar', text: 'STOP' }),
+        el('p', { class: 'big', text: doseLabel(med, qty) + ' at ' + L.fmtWhen(t, Date.now()) }), warnList(warnings),
+        el('p', { class: 'small' }, own ? 'To log it anyway, enter your code.'
+          : ['To log it anyway, type this code: ', el('strong', { class: 'code', 'data-code': code, text: code })]),
+        input, wrong],
+      [btn("Don't log", '', closeSheet), logBtn]);
+    $('sheet').firstChild.classList.add('stop');
+    if (S.prefs.alarmSound) siren();
+    try { if (navigator.vibrate) navigator.vibrate([400, 150, 400, 150, 400]); } catch (e) { /* optional */ }
   }
 
   // Every "Took" button asks when: now, or an earlier time.
@@ -200,7 +233,7 @@
     var warnNow = L.check(S.config, S.entries, med.id, qty, now).length > 0;
     var when = el('input', { type: 'datetime-local', value: toLocalInput(now), max: toLocalInput(now) });
     function ago(mins) {
-      return btn(L.fmtDur(mins * L.MIN) + ' ago', 'plain small', function () { logDose(med, qty, nowMinute() - mins * L.MIN); }, L.fmtTime(now - mins * L.MIN));
+      return btn(L.fmtDur(mins * L.MIN), 'plain small', function () { logDose(med, qty, nowMinute() - mins * L.MIN); }, L.fmtTime(now - mins * L.MIN));
     }
     var problem = el('p', { class: 'flag', role: 'alert' });
     problem.hidden = true;
@@ -214,7 +247,7 @@
     openSheet('When did you take it?',
       [el('p', { class: 'big', text: doseLabel(med, qty) }),
         btn('Took it now', (warnNow ? 'warn ' : '') + 'wide', function () { logDose(med, qty, nowMinute()); }, L.fmtTime(now) + (warnNow ? ' · check first' : '')),
-        el('h3', { class: 'sub', text: 'Took it earlier' }),
+        el('h3', { class: 'sub', text: 'Took it earlier: how long ago?' }),
         el('div', { class: 'btnrow chips' }, ago(15), ago(30), ago(60), ago(120)),
         field('Or pick the time', null, when),
         problem,
@@ -626,6 +659,20 @@
       el('div', { class: 'btnrow' }, btn('Test the reminder', 'plain wide', testReminder)),
       el('p', { class: 'muted small', text: 'Reminders only work while Meds is open on the screen. They cannot sound when the app is closed or the phone is locked. Each medicine can be left out in its own settings.' })));
 
+    main.appendChild(el('h2', { text: 'Stop alarm' }));
+    var code = el('input', { type: 'text', inputmode: 'numeric', autocomplete: 'off', maxlength: '8', value: S.prefs.code, placeholder: 'not set' });
+    code.addEventListener('change', function () {
+      S.prefs.code = code.value.replace(/\D/g, '').slice(0, 8);
+      code.value = S.prefs.code;
+      save();
+      toast(S.prefs.code ? 'Code saved.' : 'No code of your own: the alarm will show one to type.');
+    });
+    main.appendChild(el('section', { class: 'card', 'data-card': 'alarm' },
+      prefCheck('alarm', 'Red alarm and a code before logging a dose that is too soon or over a limit'),
+      prefCheck('alarmSound', 'Sound the alarm'),
+      field('Your own code (numbers, optional)', 'Blank: the alarm shows a 4-digit code to type. With your own code set, it is not shown. It is a speed bump, not a lock: anyone holding the phone can read or change it here.', code),
+      el('p', { class: 'muted small', text: 'With the alarm off, the same doses get the plain amber "Check before logging" screen.' })));
+
     main.appendChild(el('h2', { text: 'Look' }));
     main.appendChild(el('section', { class: 'card' }, el('div', { class: 'seg', role: 'group', 'aria-label': 'Light or dark' },
       [['auto', 'Match phone'], ['light', 'Light'], ['dark', 'Dark']].map(function (o) {
@@ -826,6 +873,24 @@
       osc.stop(t0 + dt + 0.24);
     });
     return true;
+  }
+  // Two-tone alarm for the stop screen. Short, so it cannot keep going after the screen is closed.
+  function siren() {
+    unlockAudio();
+    if (!audio || audio.state === 'closed') return;
+    var t0 = audio.currentTime + 0.03;
+    [0, 1, 2, 3, 4, 5].forEach(function (i) {
+      var osc = audio.createOscillator(), gain = audio.createGain(), at = t0 + i * 0.3;
+      osc.type = 'square';
+      osc.frequency.value = i % 2 ? 620 : 930;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(0.35, at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.27);
+      osc.connect(gain);
+      gain.connect(audio.destination);
+      osc.start(at);
+      osc.stop(at + 0.29);
+    });
   }
   function buzz() { try { if (navigator.vibrate) navigator.vibrate([250, 120, 250]); } catch (e) { /* optional */ } }
 

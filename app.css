@@ -189,7 +189,7 @@ label.check input { width: 28px; height: 28px; flex: none; accent-color: var(--g
   display: flex; align-items: flex-end; justify-content: center;
 }
 .sheetbox {
-  background: var(--card); color: var(--text); width: 100%; max-width: 720px; max-height: 92vh; overflow-y: auto;
+  background: var(--card); color: var(--text); width: 100%; max-width: 720px; max-height: 92vh; max-height: 92dvh; overflow-y: auto;
   border-radius: 18px 18px 0 0; padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
 }
 .sheetbox h2 { color: var(--text); text-transform: none; letter-spacing: 0; font-size: 1.3rem; margin: 0 0 12px; }
@@ -232,7 +232,28 @@ html[data-theme="dark"] .toast { background: #e9efea; color: #14201a; }
 }
 
 /* "when did you take it" sheet */
-h3.sub { font-size: 1rem; color: var(--muted); margin: 18px 0 0; }
-.btnrow.chips .btn { flex: 1 1 40%; }
+h3.sub { font-size: 1rem; color: var(--muted); margin: 14px 0 0; }
+.btnrow.chips { flex-wrap: nowrap; gap: 8px; margin-top: 8px; }
+.btnrow.chips .btn { flex: 1 1 0; min-width: 0; padding-left: 4px; padding-right: 4px; }
 .sheetbox > .btn.wide { margin-top: 10px; }
-.btnrow.chips + .field { margin-top: 18px; }
+.btnrow.chips + .field { margin-top: 14px; }
+
+/* stop screen: a dose that breaks a gap or a limit */
+.btn:disabled { opacity: .4; }
+.sheetbox.stop { border-top: 10px solid #c4161c; }
+.sheetbox.stop h2 { color: var(--red); }
+.stopbar {
+  background: #c4161c; color: #fff; font-weight: 800; font-size: 1.6rem; letter-spacing: .2em; text-align: center;
+  border-radius: 12px; padding: 10px; margin: 0 0 12px;
+}
+.sheetbox.stop .warnlist li { background: #fde3e1; color: #7a0c0c; }
+html[data-theme="dark"] .sheetbox.stop .warnlist li { background: #4a1512; color: #ffd9d5; }
+.sheetbox.stop input { font-size: 1.5rem; letter-spacing: .2em; text-align: center; }
+.code { font-size: 1.5rem; letter-spacing: .15em; white-space: nowrap; }
+@media (prefers-reduced-motion: no-preference) {
+  /* One flash a second: slow enough to be safe for people sensitive to flashing. */
+  .stopbar { animation: stopflash 1s steps(1, end) infinite; }
+  .sheetbox.stop { animation: rise .16s ease-out, stopedge 1s steps(1, end) infinite; }
+  @keyframes stopflash { 0%, 100% { background: #c4161c; color: #fff; } 50% { background: #fff; color: #c4161c; } }
+  @keyframes stopedge { 0%, 100% { border-top-color: #c4161c; } 50% { border-top-color: #ffb4ae; } }
+}
