@@ -1,0 +1,40 @@
+# Meds
+
+A private medication log that installs on a phone as a web app.
+
+- Opens on the dose that is due now, with one-tap "Took it" buttons.
+- Rolling 24-hour totals, a shared paracetamol limit, minimum gaps and the earliest next time for each medicine.
+- Warns when a dose is too soon or over a limit, and still lets you log it.
+- Log with a column per medicine plus bowels, pain and notes. Edit, delete and undo.
+- "Copy last 3 days", and backup and restore to a file.
+- Works offline. Light and dark.
+
+## Privacy
+
+There is no server, no login and no analytics. Medicines and the log are kept in the browser's own storage on the device and are never sent anywhere. This repository holds code only: it ships with a single placeholder medicine.
+
+A medicine list can be loaded once from a setup link of the form `…/#setup=<text>`. Everything after the `#` stays in the browser and is not sent to the web server.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `index.html`, `app.css`, `app.js` | The screens |
+| `logic.js` | Dose timing and totals (no DOM, no storage) |
+| `sw.js` | Offline copy of the app files |
+| `manifest.webmanifest`, `icons/` | Install name, colours and icon |
+| `tests/logic.test.js` | Tests for the timing and totals, using made-up medicines |
+
+## Tests
+
+```
+node --test tests/logic.test.js
+```
+
+## Releasing a change
+
+Change `CACHE` in `sw.js` and `VERSION` in `app.js`, so installed phones fetch the new files.
+
+## Not medical advice
+
+The app only applies the gaps and limits typed into its settings. A limit left blank is shown as "not set" and is never guessed. Check doses with a doctor or pharmacist.

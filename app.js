@@ -1,0 +1,767 @@
+/* Meds: screens and storage. Everything is kept in this browser's own storage on this device.
+   This file makes no network requests. */
+(function () {
+  'use strict';
+  var L = window.MedsLogic;
+  var KEY = 'meds.v1';
+  var VERSION = '1.0.0';
+
+  // What a fresh install starts with. Real medicines come from Settings or a setup link.
+  var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
+
+  var BOWELS = [
+    ['', 'Not recorded'], ['none', 'None'],
+    ['1', 'Type 1: hard lumps'], ['2', 'Type 2: lumpy'], ['3', 'Type 3: cracked'], ['4', 'Type 4: smooth'],
+    ['5', 'Type 5: soft blobs'], ['6', 'Type 6: mushy'], ['7', 'Type 7: watery']
+  ];
+
+  var S = { config: null, entries: [], undo: [], theme: 'auto', lastBackup: null };
+  var view = 'now';
+  var logLimit = 200;
+  var storageOk = true;
+  var memStore = null;
+
+  /* ---------- storage ---------- */
+
+  function readStore() {
+    try { return window.localStorage.getItem(KEY); } catch (e) { storageOk = false; return memStore; }
+  }
+  function writeStore(text) {
+    try { window.localStorage.setItem(KEY, text); return true; } catch (e) { storageOk = false; memStore = text; return false; }
+  }
+
+  function load() {
+    var raw = readStore();
+    if (raw) {
+      try {
+        var o = JSON.parse(raw);
+        S.config = L.normaliseConfig(o.config);
+        S.entries = (o.entries || []).map(L.normaliseEntry);
+        S.undo = Array.isArray(o.undo) ? o.undo : [];
+        S.theme = o.theme === 'light' || o.theme === 'dark' ? o.theme : 'auto';
+        S.lastBackup = o.lastBackup || null;
+        return;
+      } catch (e) {
+        try { window.localStorage.setItem(KEY + '.unreadable', raw); } catch (e2) { /* keep going */ }
+      }
+    }
+    S.config = L.normaliseConfig(STARTER);
+    S.entries = [];
+  }
+
+  function save() {
+    var ok = writeStore(JSON.stringify({ v: 1, config: S.config, entries: S.entries, undo: S.undo, theme: S.theme, lastBackup: S.lastBackup }));
+    if (!ok && storageOk === false && !save.warned) {
+      save.warned = true;
+      toast('This browser is not saving data. Open Meds in Chrome.');
+    }
+  }
+
+  function nowMinute() { return Math.floor(Date.now() / L.MIN) * L.MIN; }
+
+  /* ---------- small DOM helpers ---------- */
+
+  function el(tag, props) {
+    var node = document.createElement(tag), i, k;
+    props = props || {};
+    for (k in props) {
+      var v = props[k];
+      if (v === null || v === undefined || v === false) continue;
+      if (k === 'class') node.className = v;
+      else if (k === 'text') node.textContent = v;
+      else if (k.slice(0, 2) === 'on') node.addEventListener(k.slice(2), v);
+      else if (k === 'value') node.value = v;
+      else if (k === 'checked' || k === 'disabled' || k === 'selected' || k === 'readOnly') node[k] = !!v;
+      else node.setAttribute(k, v === true ? '' : v);
+    }
+    for (i = 2; i < arguments.length; i++) append(node, arguments[i]);
+    return node;
+  }
+  function append(node, kid) {
+    if (kid === null || kid === undefined || kid === false) return;
+    if (Array.isArray(kid)) kid.forEach(function (x) { append(node, x); });
+    else node.appendChild(typeof kid === 'string' ? document.createTextNode(kid) : kid);
+  }
+  function $(id) { return document.getElementById(id); }
+  function notSet() { return el('span', { class: 'notset', text: 'not set' }); }
+  function btn(label, cls, onclick, sub) {
+    return el('button', { type: 'button', class: 'btn' + (cls ? ' ' + cls : ''), onclick: onclick }, label, sub ? el('small', { text: sub }) : null);
+  }
+  function field(label, hint, input) {
+    return el('label', { class: 'field' }, label, hint ? el('span', { class: 'hint', text: hint }) : null, input);
+  }
+
+  /* ---------- toast ---------- */
+
+  var toastTimer = null;
+  function toast(text, actionLabel, action) {
+    var t = $('toast');
+    t.textContent = '';
+    t.appendChild(el('span', { text: text }));
+    if (actionLabel) t.appendChild(el('button', { type: 'button', onclick: function () { hideToast(); action(); } }, actionLabel));
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(hideToast, actionLabel ? 9000 : 5000);
+  }
+  function hideToast() { $('toast').hidden = true; }
+
+  /* ---------- sheet (dialog) ---------- */
+
+  var sheetOpen = false, skipPop = false;
+  function openSheet(title, body, buttons) {
+    var s = $('sheet');
+    s.textContent = '';
+    var box = el('div', { class: 'sheetbox', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'sheet-title' },
+      el('h2', { id: 'sheet-title', text: title, tabindex: '-1' }), body, buttons ? el('div', { class: 'btnrow' }, buttons) : null);
+    s.appendChild(box);
+    s.hidden = false;
+    if (!sheetOpen) {
+      sheetOpen = true;
+      try { history.pushState({ sheet: 1 }, ''); } catch (e) { /* not available here */ }
+    }
+    box.scrollTop = 0;
+    box.querySelector('h2').focus();
+  }
+  function closeSheet() {
+    if (!sheetOpen) return;
+    sheetOpen = false;
+    $('sheet').hidden = true;
+    $('sheet').textContent = '';
+    try {
+      if (history.state && history.state.sheet) { skipPop = true; history.back(); }
+    } catch (e) { /* not available here */ }
+  }
+  window.addEventListener('popstate', function () {
+    if (skipPop) { skipPop = false; return; }
+    if (sheetOpen) { sheetOpen = false; $('sheet').hidden = true; $('sheet').textContent = ''; }
+  });
+  $('sheet').addEventListener('click', function (e) { if (e.target === $('sheet')) closeSheet(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && sheetOpen) closeSheet(); });
+
+  /* ---------- undo ---------- */
+
+  function pushUndo(u) {
+    S.undo.push(u);
+    while (S.undo.length > 30) S.undo.shift();
+  }
+  function undo() {
+    var u = S.undo.pop();
+    if (!u) { toast('Nothing to undo.'); return; }
+    if (u.op === 'add') S.entries = S.entries.filter(function (e) { return e.id !== u.id; });
+    else if (u.op === 'edit') S.entries = S.entries.map(function (e) { return e.id === u.before.id ? u.before : e; });
+    else if (u.op === 'delete') S.entries.push(u.before);
+    else if (u.op === 'replace') { S.config = L.normaliseConfig(u.config); S.entries = u.entries.map(L.normaliseEntry); }
+    save();
+    render();
+    toast('Undone: ' + u.label);
+  }
+
+  /* ---------- logging ---------- */
+
+  function doseLabel(med, qty) { return L.medLabel(med) + ', ' + L.fmtQty(qty, med.unit); }
+
+  function addEntry(entry, label) {
+    S.entries.push(entry);
+    pushUndo({ op: 'add', id: entry.id, label: label });
+    save();
+    render();
+    toast('Logged ' + label + ' at ' + L.fmtTime(entry.t) + '.', 'Undo', undo);
+    if (navigator.storage && navigator.storage.persist) { try { navigator.storage.persist(); } catch (e) { /* optional */ } }
+  }
+
+  function takeDose(med, qty) {
+    var t = nowMinute();
+    var warnings = L.check(S.config, S.entries, med.id, qty, t);
+    function go() {
+      var doses = {};
+      doses[med.id] = qty;
+      addEntry(L.normaliseEntry({ t: nowMinute(), doses: doses }), doseLabel(med, qty));
+    }
+    if (!warnings.length) { go(); return; }
+    openSheet('Check before logging',
+      [el('p', { class: 'big', text: doseLabel(med, qty) }), warnList(warnings),
+        el('p', { class: 'muted small', text: 'You can still log it. The log will mark this dose.' })],
+      [btn("Don't log", 'plain', closeSheet), btn('Log anyway', 'warn', function () { closeSheet(); go(); })]);
+  }
+
+  function warnList(warnings) {
+    return el('ul', { class: 'warnlist' }, warnings.map(function (w) { return el('li', { text: w.text }); }));
+  }
+
+  /* ---------- Now screen ---------- */
+
+  function nextText(med, now) {
+    var r = L.earliestNext(S.config, S.entries, med.id, now);
+    if (!r.known) return [notSet(), el('small', { text: 'No minimum gap or 24-hour limit set.' })];
+    if (r.ready) return ['now'];
+    if (r.never) return [el('span', { class: 'warnmark', text: 'never within the limit' }), el('small', { text: 'The smallest dose is larger than the 24-hour limit.' })];
+    var from = r.fromId ? L.findMed(S.config, r.fromId) : null, why = '';
+    if (r.reason === 'own') why = L.fmtNum(r.gapH) + ' h minimum gap';
+    else if (r.reason === 'para') why = L.fmtNum(r.gapH) + ' h gap after ' + from.name + ' (paracetamol)';
+    else if (r.reason === 'opioid') why = L.fmtNum(r.gapH) + ' h gap after ' + from.name;
+    else if (r.reason === 'max') why = '24-hour limit of ' + L.fmtNum(r.max);
+    else if (r.reason === 'para-limit') why = 'paracetamol 24-hour limit';
+    return [L.fmtWhen(r.t, now), el('small', { text: 'in ' + L.fmtDur(r.t - now) + ' · ' + why })];
+  }
+
+  function medCard(med, now, slot, allSlots) {
+    var doses = L.dosesBefore(S.entries, now);
+    var last = L.lastDose(doses, med.id);
+    var tot = L.total24(doses, med.id, now);
+    var chipText = med.times.length ? med.times.map(function (hm) { return L.fmtTime(slotMs(now, hm)); }).join(', ') : 'as needed';
+    var card = el('section', { class: 'card' + (slot ? ' due' : ''), 'data-med': med.id },
+      el('div', { class: 'cardhead' }, el('h3', { text: L.medLabel(med) }), el('span', { class: 'chip', text: chipText })));
+
+    if (slot) {
+      var late = now - slot.t;
+      card.appendChild(el('p', { class: 'dueline' + (slot.state === 'overdue' ? ' over' : '') },
+        slot.state === 'overdue' ? 'Overdue: was due ' + L.fmtWhen(slot.t, now) + ' (' + L.fmtDur(late) + ' ago)'
+          : late > 0 ? 'Due now: ' + L.fmtTime(slot.t) + ' (' + L.fmtDur(late) + ' ago)'
+            : 'Due ' + L.fmtTime(slot.t) + (late < 0 ? ' (in ' + L.fmtDur(-late) + ')' : '')));
+    } else if (med.times.length) {
+      var today = allSlots.filter(function (s) { return s.medId === med.id && s.state === 'taken' && s.t > now - 12 * L.H; }).pop();
+      var up = allSlots.filter(function (s) { return s.medId === med.id && s.state === 'upcoming'; })[0];
+      var bits = [];
+      if (today) bits.push('Taken ' + L.fmtWhen(today.dose.t, now) + '.');
+      if (up) bits.push('Next due ' + L.fmtWhen(up.t, now) + '.');
+      if (bits.length) card.appendChild(el('p', { class: 'muted', text: bits.join(' ') }));
+    }
+    if (med.caution) card.appendChild(el('p', { class: 'flag', text: med.caution }));
+    L.activeNotes(S.config, S.entries, med.id, now).forEach(function (a) {
+      card.appendChild(el('p', { class: 'flag info', text: L.medLabel(a.med) + ' still active: taken ' + L.fmtWhen(a.takenT, now) + ' (until ' + L.fmtWhen(a.until, now) + ')' }));
+    });
+
+    card.appendChild(el('dl', { class: 'facts' },
+      el('dt', { text: 'Earliest next' }), el('dd', { class: 'next' }, nextText(med, now)),
+      el('dt', { text: 'Last dose' }), el('dd', null, last
+        ? [L.fmtWhen(last.t, now), el('small', { text: L.fmtQty(last.qty, med.unit) + ' · ' + L.fmtDur(now - last.t) + ' ago' })]
+        : el('span', { class: 'notset', text: 'none logged' })),
+      el('dt', { text: 'Last 24 h' }), el('dd', null, L.fmtQty(tot, med.unit), el('small', null, 'Limit: ', med.maxPer24 === null ? notSet() : L.fmtNum(med.maxPer24))),
+      el('dt', { text: 'Min gap' }), el('dd', null, med.minGapH === null ? notSet() : L.fmtNum(med.minGapH) + ' h')));
+
+    var row = el('div', { class: 'btnrow' });
+    med.doses.forEach(function (q) {
+      var warn = L.check(S.config, S.entries, med.id, q, nowMinute()).length > 0;
+      var label = med.doses.length === 1 ? 'Took it' : 'Took ' + L.fmtNum(q);
+      var sub = (med.doses.length === 1 ? L.fmtQty(q, med.unit) : '') + (warn ? (med.doses.length === 1 ? ' · ' : '') + 'check first' : '');
+      row.appendChild(btn(label, warn ? 'warn' : '', function () { takeDose(med, q); }, sub));
+    });
+    card.appendChild(row);
+    return card;
+  }
+
+  function slotMs(now, hm) {
+    var d = new Date(now), p = hm.split(':');
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), +p[0], +p[1]).getTime();
+  }
+
+  function paraCard(now) {
+    var meds = S.config.meds.filter(function (m) { return m.paraMg && !m.archived; });
+    if (!meds.length) return null;
+    var mg = L.paraTotal24(S.config, L.dosesBefore(S.entries, now), now), lim = S.config.paraLimitMg;
+    var card = el('section', { class: 'card', 'data-card': 'para' },
+      el('div', { class: 'cardhead' }, el('h3', { text: 'Paracetamol, all brands' }), el('span', { class: 'chip', text: 'last 24 h' })));
+    if (lim === null) {
+      card.appendChild(el('p', { class: 'big' }, L.fmtNum(mg) + ' mg'));
+      card.appendChild(el('p', { class: 'muted' }, 'Limit: ', notSet()));
+    } else {
+      var bar = el('div', { class: 'bar' + (mg > lim ? ' over' : '') }, el('i'));
+      bar.firstChild.style.width = Math.min(100, (mg / lim) * 100) + '%';
+      card.appendChild(el('p', { class: 'big', text: L.fmtNum(mg) + ' of ' + L.fmtNum(lim) + ' mg' }));
+      card.appendChild(bar);
+      card.appendChild(el('p', { class: 'muted small', text: mg > lim ? 'Over by ' + L.fmtNum(mg - lim) + ' mg.' : L.fmtNum(lim - mg) + ' mg left. Counts ' + meds.map(function (m) { return m.name; }).join(' + ') + '.' }));
+    }
+    return card;
+  }
+
+  function renderNow(main) {
+    var now = Date.now();
+    var meds = S.config.meds.filter(function (m) { return !m.archived; });
+    var allSlots = L.slots(S.config, S.entries, now);
+    var due = allSlots.filter(function (s) { return s.state === 'due' || s.state === 'overdue'; });
+    var dueByMed = {};
+    due.forEach(function (s) { dueByMed[s.medId] = s; });   // latest slot per medicine
+
+    if (!storageOk) main.appendChild(el('p', { class: 'flag', text: 'This browser is not saving data. Anything you log here will be lost. Open Meds in Chrome.' }));
+    if (meds.length === 1 && meds[0].id === 'example' && !S.entries.length) {
+      main.appendChild(el('section', { class: 'card quiet' }, el('p', null, el('strong', { text: 'Welcome. ' }), 'Add your medicines in Settings, or open your setup link.')));
+    }
+
+    if (meds.some(function (m) { return m.times.length; })) {
+      main.appendChild(el('h2', { text: 'Due now' }));
+      if (Object.keys(dueByMed).length) {
+        meds.forEach(function (m) { if (dueByMed[m.id]) main.appendChild(medCard(m, now, dueByMed[m.id], allSlots)); });
+      } else {
+        var up = allSlots.filter(function (s) { return s.state === 'upcoming'; })[0];
+        var upMed = up ? L.findMed(S.config, up.medId) : null;
+        main.appendChild(el('section', { class: 'card quiet', 'data-card': 'nothing-due' },
+          el('p', null, el('strong', { text: 'Nothing due right now.' })),
+          upMed ? el('p', { text: 'Next: ' + L.medLabel(upMed) + ', ' + L.fmtWhen(up.t, now) + '.' }) : null));
+      }
+    }
+
+    var rest = meds.filter(function (m) { return !dueByMed[m.id]; });
+    if (rest.length) main.appendChild(el('h2', { text: 'Medicines' }));
+    var para = paraCard(now), paraPlaced = false;
+    rest.forEach(function (m) {
+      if (m.paraMg && para && !paraPlaced) { main.appendChild(para); paraPlaced = true; }
+      main.appendChild(medCard(m, now, null, allSlots));
+    });
+    if (para && !paraPlaced) main.appendChild(para);
+
+    main.appendChild(btn('Add bowels, pain or a note', 'plain wide', function () { editEntry(null); }));
+  }
+
+  /* ---------- entry sheet (add or edit a log row) ---------- */
+
+  function toLocalInput(t) {
+    var d = new Date(t), p = function (n) { return (n < 10 ? '0' : '') + n; };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function editEntry(existing) {
+    var draft = existing ? JSON.parse(JSON.stringify(existing)) : { id: null, t: nowMinute(), doses: {}, bowels: null, pain: null, note: '' };
+    var when = el('input', { type: 'datetime-local', value: toLocalInput(draft.t) });
+    var meds = S.config.meds.filter(function (m) { return !m.archived || draft.doses[m.id]; });
+    var steppers = meds.map(function (m) {
+      var step = Math.min.apply(null, m.doses) < 1 ? 0.5 : 1;
+      var out = el('output', { text: L.fmtNum(draft.doses[m.id] || 0) });
+      function bump(d) {
+        var v = Math.max(0, (draft.doses[m.id] || 0) + d);
+        if (v) draft.doses[m.id] = v; else delete draft.doses[m.id];
+        out.textContent = L.fmtNum(v);
+      }
+      return el('div', { class: 'stepper' }, el('span', { class: 'name', text: L.medLabel(m) }),
+        el('span', { class: 'ctl' },
+          el('button', { type: 'button', class: 'iconbtn', 'aria-label': 'One less ' + m.name, onclick: function () { bump(-step); } }, '−'),
+          out,
+          el('button', { type: 'button', class: 'iconbtn', 'aria-label': 'One more ' + m.name, onclick: function () { bump(step); } }, '+')));
+    });
+    var bowels = el('select', null, BOWELS.map(function (b) {
+      return el('option', { value: b[0], selected: String(draft.bowels === null ? '' : draft.bowels) === b[0] }, b[1]);
+    }));
+    var painOpts = [el('option', { value: '', selected: draft.pain === null }, 'Not recorded')];
+    for (var i = 0; i <= 10; i++) painOpts.push(el('option', { value: String(i), selected: draft.pain === i }, i + (i === 0 ? ' (none)' : i === 10 ? ' (worst)' : '')));
+    var pain = el('select', null, painOpts);
+    var note = el('textarea', { value: draft.note || '', rows: '3' });
+
+    function collect() {
+      var t = new Date(when.value).getTime();
+      if (!isFinite(t)) { toast('Set the date and time.'); return null; }
+      return L.normaliseEntry({ id: existing ? existing.id : null, t: t, doses: draft.doses, bowels: bowels.value, pain: pain.value, note: note.value.trim() });
+    }
+    function commit(entry) {
+      closeSheet();
+      if (existing) {
+        S.entries = S.entries.map(function (e) { return e.id === existing.id ? entry : e; });
+        pushUndo({ op: 'edit', before: existing, label: 'edit to ' + L.fmtTime(existing.t) + ' entry' });
+        save(); render();
+        toast('Saved.', 'Undo', undo);
+      } else {
+        addEntry(entry, L.entryText(S.config, entry) || 'entry');
+      }
+    }
+    function onSave() {
+      var entry = collect();
+      if (!entry) return;
+      if (!Object.keys(entry.doses).length && entry.bowels === null && entry.pain === null && !entry.note) { toast('Nothing to save yet.'); return; }
+      var changed = !existing || existing.t !== entry.t || JSON.stringify(existing.doses) !== JSON.stringify(entry.doses);
+      var others = S.entries.filter(function (e) { return !existing || e.id !== existing.id; }).concat(entry);
+      var warnings = changed ? L.entryWarnings(S.config, others, entry) : [];
+      if (changed) {
+        Object.keys(entry.doses).forEach(function (id) {
+          var m = L.findMed(S.config, id);
+          if (m && m.caution && !(existing && existing.doses[id])) warnings.push({ code: 'caution', text: m.name + ': ' + m.caution });
+        });
+      }
+      if (!warnings.length) { commit(entry); return; }
+      openSheet('Check before saving',
+        [el('p', { class: 'big', text: L.fmtWhen(entry.t, Date.now()) }), warnList(warnings), el('p', { class: 'muted small', text: 'You can still save it.' })],
+        [btn("Don't save", 'plain', closeSheet), btn('Save anyway', 'warn', function () { commit(entry); })]);
+    }
+    function onDelete() {
+      closeSheet();
+      S.entries = S.entries.filter(function (e) { return e.id !== existing.id; });
+      pushUndo({ op: 'delete', before: existing, label: 'delete of ' + L.fmtTime(existing.t) + ' entry' });
+      save(); render();
+      toast('Entry deleted.', 'Undo', undo);
+    }
+
+    openSheet(existing ? 'Edit entry' : 'Add entry',
+      [field('When', null, when),
+        meds.length ? el('div', { class: 'field' }, 'Medicines taken', steppers) : null,
+        field('Bowels', 'Bristol stool type', bowels), field('Pain', '0 to 10', pain), field('Notes', null, note)],
+      [btn('Cancel', 'plain', closeSheet), existing ? btn('Delete', 'danger', onDelete) : null, btn('Save', '', onSave)]);
+  }
+
+  /* ---------- Log screen ---------- */
+
+  function totalsCard(now) {
+    var doses = L.dosesBefore(S.entries, now), items = [];
+    S.config.meds.forEach(function (m) {
+      var tot = L.total24(doses, m.id, now);
+      if (m.archived && !tot) return;
+      items.push(el('li', null, el('span', { text: L.medLabel(m) }),
+        el('b', null, L.fmtNum(tot) + ' of ', m.maxPer24 === null ? notSet() : L.fmtNum(m.maxPer24))));
+    });
+    if (S.config.meds.some(function (m) { return m.paraMg; })) {
+      items.push(el('li', null, el('span', { text: 'Paracetamol, all brands' }),
+        el('b', null, L.fmtNum(L.paraTotal24(S.config, doses, now)) + ' of ', S.config.paraLimitMg === null ? notSet() : L.fmtNum(S.config.paraLimitMg) + ' mg')));
+    }
+    return el('section', { class: 'card', 'data-card': 'totals' }, el('h3', { text: 'Last 24 hours' }),
+      el('p', { class: 'muted small', text: 'Rolling total up to ' + L.fmtTime(now) + '.' }), el('ul', { class: 'totals' }, items));
+  }
+
+  function renderLog(main) {
+    var now = Date.now();
+    main.appendChild(totalsCard(now));
+    main.appendChild(el('div', { class: 'btnrow' },
+      btn('Add entry', 'small', function () { editEntry(null); }),
+      btn('Undo', 'plain small', undo),
+      btn('Copy last 3 days', 'plain small', copyLast3)));
+    main.appendChild(el('h2', { text: 'Log' }));
+
+    // Newest first; rows logged in the same minute keep the latest tap on top.
+    var rows = S.entries.map(function (e, i) { return [e, i]; })
+      .sort(function (a, b) { return b[0].t - a[0].t || b[1] - a[1]; })
+      .map(function (x) { return x[0]; });
+    if (!rows.length) {
+      main.appendChild(el('div', { class: 'card empty', text: 'Nothing logged yet. Doses you log on the Now screen appear here.' }));
+      return;
+    }
+    var used = {};
+    rows.forEach(function (e) { Object.keys(e.doses).forEach(function (id) { used[id] = true; }); });
+    var cols = S.config.meds.filter(function (m) { return !m.archived || used[m.id]; });
+    var ncols = cols.length + 4;
+    var thead = el('thead', null, el('tr', null, el('th', { class: 'when', scope: 'col', text: 'Time' }),
+      cols.map(function (m) { return el('th', { scope: 'col' }, m.name, m.strength ? el('div', { class: 'strength', text: m.strength }) : null); }),
+      el('th', { scope: 'col', text: 'Bowels' }), el('th', { scope: 'col', text: 'Pain' }), el('th', { class: 'notes', scope: 'col', text: 'Notes' })));
+    var tbody = el('tbody'), lastDay = null;
+    rows.slice(0, logLimit).forEach(function (e) {
+      var day = L.dayStart(e.t);
+      if (day !== lastDay) {
+        lastDay = day;
+        tbody.appendChild(el('tr', { class: 'day' }, el('th', { colspan: String(ncols), scope: 'colgroup', text: L.fmtDay(e.t, true) + (day === L.dayStart(now) ? ' (today)' : '') })));
+      }
+      var warns = L.entryWarnings(S.config, S.entries, e);
+      var open = function () { editEntry(e); };
+      tbody.appendChild(el('tr', { class: 'row', 'data-entry': e.id, onclick: open },
+        el('td', { class: 'when' },
+          el('button', { type: 'button', class: 'rowbtn', 'aria-label': 'Edit entry at ' + L.fmtTime(e.t), onclick: function (ev) { ev.stopPropagation(); open(); } }, L.fmtTime(e.t)),
+          warns.length ? el('div', { class: 'warnmark small', title: warns.map(function (w) { return w.text; }).join(' '), text: warnWord(warns) }) : null),
+        cols.map(function (m) { return el('td', { class: 'q', text: e.doses[m.id] ? L.fmtNum(e.doses[m.id]) : '' }); }),
+        el('td', { text: e.bowels === null ? '' : e.bowels === 'none' ? 'none' : 'type ' + e.bowels }),
+        el('td', { text: e.pain === null ? '' : String(e.pain) }),
+        el('td', { class: 'notes', text: e.note || '' })));
+    });
+    main.appendChild(el('div', { class: 'logwrap' }, el('table', { class: 'log' }, thead, tbody)));
+    main.appendChild(el('p', { class: 'muted small', text: 'Tap a row to edit or delete it. Swipe sideways to see every column.' }));
+    if (rows.length > logLimit) main.appendChild(btn('Show older entries', 'plain wide', function () { logLimit += 200; render(); }));
+  }
+
+  function warnWord(warns) {
+    var soon = warns.some(function (w) { return w.code === 'too-soon' || w.code === 'opioid-gap'; });
+    var over = warns.some(function (w) { return w.code === 'over-max' || w.code === 'over-para'; });
+    return soon && over ? 'too soon, over limit' : soon ? 'too soon' : 'over limit';
+  }
+
+  /* ---------- copy, backup, restore ---------- */
+
+  function copyLast3() {
+    var text = L.buildCopyText(S.config, S.entries, Date.now(), 3);
+    var box = el('textarea', { class: 'copybox', readOnly: true, value: text, 'aria-label': 'Last 3 days as text' });
+    var status = el('p', { class: 'muted', text: 'Copying…' });
+    openSheet('Last 3 days', [status, box], [btn('Close', 'plain', closeSheet), btn('Copy again', '', doCopy)]);
+    function fallback() {
+      box.focus(); box.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      status.textContent = ok ? 'Copied. Paste it into a message or email.' : 'Could not copy automatically. Press and hold the text below, then choose Copy.';
+    }
+    function doCopy() {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { status.textContent = 'Copied. Paste it into a message or email.'; }, fallback);
+      } else fallback();
+    }
+    doCopy();
+  }
+
+  function backup() {
+    var now = Date.now(), d = new Date(now), p = function (n) { return (n < 10 ? '0' : '') + n; };
+    var name = 'meds-backup-' + d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + '.json';
+    var url = URL.createObjectURL(new Blob([L.makeBackup(S.config, S.entries, now)], { type: 'application/json' }));
+    var a = el('a', { href: url, download: name });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+    S.lastBackup = now;
+    save();
+    render();
+    toast('Backup saved to your Downloads as ' + name + '.');
+  }
+
+  function restoreFrom(file) {
+    var reader = new FileReader();
+    reader.onerror = function () { toast('Could not read that file.'); };
+    reader.onload = function () {
+      var data;
+      try { data = L.parseBackup(String(reader.result)); } catch (e) { toast('That is not a Meds backup file.'); return; }
+      openSheet('Restore this backup?',
+        [el('p', { text: file.name }),
+          el('p', { class: 'big', text: data.entries.length + ' log entries, ' + data.config.meds.filter(function (m) { return !m.archived; }).length + ' medicines' }),
+          el('p', { class: 'flag', text: 'This replaces the ' + S.entries.length + ' log entries and all settings on this phone now. Undo is available straight afterwards.' })],
+        [btn('Cancel', 'plain', closeSheet), btn('Restore', 'warn', function () {
+          closeSheet();
+          replaceAll(data.config, data.entries, 'restore from backup');
+          toast('Backup restored.', 'Undo', undo);
+        })]);
+    };
+    reader.readAsText(file);
+  }
+
+  function replaceAll(config, entries, label) {
+    pushUndo({ op: 'replace', config: S.config, entries: S.entries, label: label });
+    S.config = config;
+    S.entries = entries;
+    save();
+    render();
+  }
+
+  /* ---------- Settings screen ---------- */
+
+  function medSummary(m) {
+    var d = m.doses.map(L.fmtNum).join(' or ') + ' ' + m.unit + (m.doses[m.doses.length - 1] === 1 && m.doses.length === 1 ? '' : 's');
+    var bits = [d, m.times.length ? 'at ' + m.times.map(function (hm) { return L.fmtTime(slotMs(Date.now(), hm)); }).join(', ') : 'as needed',
+      'min gap ' + (m.minGapH === null ? 'not set' : L.fmtNum(m.minGapH) + ' h'),
+      '24 h limit ' + (m.maxPer24 === null ? 'not set' : L.fmtNum(m.maxPer24))];
+    if (m.paraMg) bits.push(L.fmtNum(m.paraMg) + ' mg paracetamol each');
+    if (m.opioid) bits.push('opioid');
+    if (m.activeH !== null) bits.push('active ' + L.fmtNum(m.activeH) + ' h');
+    if (m.caution) bits.push('note: ' + m.caution);
+    return bits.join(' · ');
+  }
+
+  function numInput(value, step) {
+    return el('input', { type: 'number', inputmode: 'decimal', min: '0', step: step || 'any', value: value === null ? '' : String(value), placeholder: 'not set' });
+  }
+
+  function renderSettings(main) {
+    var meds = S.config.meds.filter(function (m) { return !m.archived; });
+    main.appendChild(el('h2', { text: 'Medicines' }));
+    meds.forEach(function (m, i) {
+      main.appendChild(el('section', { class: 'card', 'data-med': m.id }, el('div', { class: 'medrow' },
+        el('div', { class: 'grow' }, el('h3', { text: L.medLabel(m) }), el('p', { class: 'muted small', text: medSummary(m) })),
+        el('button', { type: 'button', class: 'iconbtn', 'aria-label': 'Move ' + m.name + ' up', disabled: i === 0, onclick: function () { moveMed(m.id, -1); } }, '↑'),
+        el('button', { type: 'button', class: 'iconbtn', 'aria-label': 'Move ' + m.name + ' down', disabled: i === meds.length - 1, onclick: function () { moveMed(m.id, 1); } }, '↓')),
+      el('div', { class: 'btnrow' }, btn('Edit', 'plain small', function () { editMed(m); }))));
+    });
+    main.appendChild(btn('Add a medicine', 'wide', function () { editMed(null); }));
+
+    main.appendChild(el('h2', { text: 'Shared rules' }));
+    var para = numInput(S.config.paraLimitMg), gap = numInput(S.config.opioidGapH);
+    function saveRules() {
+      S.config.paraLimitMg = L.num(para.value);
+      S.config.opioidGapH = L.num(gap.value);
+      save();
+      toast('Saved.');
+    }
+    para.addEventListener('change', saveRules);
+    gap.addEventListener('change', saveRules);
+    main.appendChild(el('section', { class: 'card' },
+      field('Paracetamol limit in 24 hours (mg)', 'One total across every medicine that contains paracetamol. Blank means not set.', para),
+      field('Minimum gap between two different opioids (hours)', 'Applies either way round. Blank means not set.', gap)));
+
+    main.appendChild(el('h2', { text: 'Look' }));
+    main.appendChild(el('section', { class: 'card' }, el('div', { class: 'seg', role: 'group', 'aria-label': 'Light or dark' },
+      [['auto', 'Match phone'], ['light', 'Light'], ['dark', 'Dark']].map(function (o) {
+        return el('button', { type: 'button', 'aria-pressed': String(S.theme === o[0]), onclick: function () { S.theme = o[0]; save(); applyTheme(); render(); } }, o[1]);
+      }))));
+
+    main.appendChild(el('h2', { text: 'Your data' }));
+    var file = el('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: function () { if (file.files[0]) restoreFrom(file.files[0]); file.value = ''; } });
+    main.appendChild(el('section', { class: 'card' },
+      el('p', { text: 'Your medicines and log are stored on this phone only. Nothing is sent anywhere.' }),
+      el('p', { class: 'muted small', text: S.lastBackup ? 'Last backup: ' + L.fmtDay(S.lastBackup, true) + ', ' + L.fmtTime(S.lastBackup) + '.' : 'No backup made yet. Clearing Chrome\'s site data or uninstalling the app erases the log, so back up now and then.' }),
+      el('div', { class: 'btnrow' }, btn('Copy last 3 days', 'plain wide', copyLast3)),
+      el('div', { class: 'btnrow' }, btn('Back up to a file', 'wide', backup)),
+      el('div', { class: 'btnrow' }, btn('Restore from a file', 'plain wide', function () { file.click(); }), file),
+      el('div', { class: 'btnrow' }, btn('Erase everything', 'danger wide', eraseAll))));
+    main.appendChild(el('p', { class: 'muted small', text: 'Meds ' + VERSION + ' · ' + S.entries.length + ' log entries on this phone.' }));
+  }
+
+  function moveMed(id, dir) {
+    var visible = S.config.meds.filter(function (m) { return !m.archived; });
+    var i = visible.map(function (m) { return m.id; }).indexOf(id), j = i + dir;
+    if (j < 0 || j >= visible.length) return;
+    var a = S.config.meds.indexOf(visible[i]), b = S.config.meds.indexOf(visible[j]);
+    S.config.meds[a] = visible[j];
+    S.config.meds[b] = visible[i];
+    save();
+    render();
+  }
+
+  function editMed(existing) {
+    var m = existing || L.normaliseMed({ name: '' }, S.config.meds.length);
+    var name = el('input', { type: 'text', value: existing ? m.name : '', autocomplete: 'off' });
+    var strength = el('input', { type: 'text', value: m.strength, placeholder: 'e.g. 500 mg', autocomplete: 'off' });
+    var unit = el('input', { type: 'text', value: m.unit, autocomplete: 'off' });
+    var doses = el('input', { type: 'text', inputmode: 'decimal', value: m.doses.join(', '), autocomplete: 'off' });
+    var gap = numInput(m.minGapH), max = numInput(m.maxPer24), para = numInput(m.paraMg), active = numInput(m.activeH);
+    var opioid = el('input', { type: 'checkbox', checked: m.opioid });
+    var caution = el('input', { type: 'text', value: m.caution, autocomplete: 'off' });
+    var timesBox = el('div');
+    function addTime(v) {
+      var input = el('input', { type: 'time', value: v || '', 'aria-label': 'Set time' });
+      var row = el('div', { class: 'timerow' }, input,
+        el('button', { type: 'button', class: 'iconbtn', 'aria-label': 'Remove this time', onclick: function () { row.remove(); } }, '×'));
+      timesBox.appendChild(row);
+    }
+    m.times.forEach(addTime);
+
+    function onSave() {
+      if (!name.value.trim()) { toast('Give the medicine a name.'); name.focus(); return; }
+      var times = Array.prototype.map.call(timesBox.querySelectorAll('input'), function (i) { return i.value; }).filter(Boolean);
+      var next = L.normaliseMed({
+        id: m.id, name: name.value, strength: strength.value, unit: unit.value, doses: doses.value, times: times,
+        minGapH: gap.value, maxPer24: max.value, paraMg: para.value, opioid: opioid.checked, activeH: active.value, caution: caution.value
+      }, 0);
+      if (existing) S.config.meds = S.config.meds.map(function (x) { return x.id === m.id ? next : x; });
+      else S.config.meds.push(next);
+      save();
+      closeSheet();
+      render();
+      toast('Saved ' + next.name + '.');
+    }
+    function onDelete() {
+      var usedInLog = S.entries.some(function (e) { return e.doses[m.id]; });
+      openSheet('Remove ' + m.name + '?',
+        [el('p', { text: usedInLog ? 'It comes off the Now screen. Doses already in the log stay there and still count towards totals.' : 'It has no doses in the log, so it is removed completely.' })],
+        [btn('Keep it', 'plain', closeSheet), btn('Remove', 'danger', function () {
+          if (usedInLog) S.config.meds = S.config.meds.map(function (x) { return x.id === m.id ? Object.assign({}, x, { archived: true, times: [] }) : x; });
+          else S.config.meds = S.config.meds.filter(function (x) { return x.id !== m.id; });
+          save(); closeSheet(); render();
+          toast('Removed ' + m.name + '.');
+        })]);
+    }
+
+    openSheet(existing ? 'Edit ' + m.name : 'Add a medicine',
+      [field('Name', null, name), field('Strength', 'Shown beside the name.', strength),
+        field('Counted in', 'tablet, capsule, mL…', unit),
+        field('Dose buttons', 'How many each "Took" button logs, e.g. 1, 2', doses),
+        el('div', { class: 'field' }, 'Set times', el('span', { class: 'hint', text: 'Leave empty for "as needed".' }), timesBox,
+          el('div', { class: 'btnrow' }, btn('Add a time', 'plain small', function () { addTime(''); }))),
+        field('Minimum gap (hours)', 'Blank means not set.', gap),
+        field('Limit in 24 hours (' + m.unit + 's)', 'Blank means not set.', max),
+        field('Paracetamol in each one (mg)', 'Counts towards the shared paracetamol limit and gap. Blank if none.', para),
+        el('label', { class: 'check' }, opioid, 'This is an opioid'),
+        field('Stays active for (hours)', 'Shows "still active" on your other opioids for this long. Blank to hide.', active),
+        field('Caution note', 'Shown on the card and before each dose is logged.', caution)],
+      [btn('Cancel', 'plain', closeSheet), existing ? btn('Remove', 'danger', onDelete) : null, btn('Save', '', onSave)]);
+  }
+
+  function eraseAll() {
+    openSheet('Erase everything?',
+      [el('p', { class: 'flag', text: 'This deletes all ' + S.entries.length + ' log entries and every medicine on this phone.' }),
+        el('p', { text: 'Make a backup first if you might want it back.' })],
+      [btn('Cancel', 'plain', closeSheet), btn('Erase', 'danger', function () {
+        closeSheet();
+        replaceAll(L.normaliseConfig(STARTER), [], 'erase everything');
+        toast('Everything erased.', 'Undo', undo);
+      })]);
+  }
+
+  /* ---------- setup link: the list travels after the #, which browsers never send to a server ---------- */
+
+  function clearHash() {
+    try { history.replaceState(history.state, '', location.pathname + location.search); }
+    catch (e) { try { location.hash = ''; } catch (e2) { /* leave it */ } }
+  }
+
+  function checkSetupLink() {
+    var m = /^#setup=([A-Za-z0-9_-]+)$/.exec(location.hash || '');
+    if (!m) return;
+    var cfg;
+    try { cfg = L.decodeSetup(m[1]); } catch (e) { clearHash(); toast('That setup link is not valid.'); return; }
+    clearHash();
+    var list = el('ul', { class: 'totals' }, cfg.meds.map(function (x) {
+      return el('li', null, el('span', null, el('strong', { text: L.medLabel(x) }), el('div', { class: 'muted small', text: medSummary(x) })));
+    }));
+    openSheet('Load this medicine list?',
+      [list,
+        el('p', { class: 'small' }, 'Paracetamol limit in 24 h: ', cfg.paraLimitMg === null ? notSet() : L.fmtNum(cfg.paraLimitMg) + ' mg'),
+        el('p', { class: 'small' }, 'Gap between opioids: ', cfg.opioidGapH === null ? notSet() : L.fmtNum(cfg.opioidGapH) + ' h'),
+        el('p', { class: 'muted small', text: 'This replaces the medicines in Settings. Your log is kept.' })],
+      [btn('Cancel', 'plain', closeSheet), btn('Load list', '', function () {
+        var ids = {};
+        cfg.meds.forEach(function (x) { ids[x.id] = true; });
+        var keep = S.config.meds.filter(function (x) { return !ids[x.id] && S.entries.some(function (e) { return e.doses[x.id]; }); })
+          .map(function (x) { return Object.assign({}, x, { archived: true, times: [] }); });
+        var next = L.normaliseConfig({ paraLimitMg: cfg.paraLimitMg, opioidGapH: cfg.opioidGapH, meds: cfg.meds.concat(keep) });
+        closeSheet();
+        replaceAll(next, S.entries, 'loading the medicine list');
+        setView('now');
+        toast('Medicine list loaded.');
+      })]);
+  }
+
+  /* ---------- frame ---------- */
+
+  function applyTheme() {
+    var dark = S.theme === 'dark' || (S.theme === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', dark ? '#14532b' : '#1b7f3b');
+  }
+
+  function renderClock() {
+    var now = Date.now();
+    $('clock').textContent = L.fmtDay(now) + ' · ' + L.fmtTime(now);
+  }
+
+  function render() {
+    var main = $('main');
+    main.textContent = '';
+    if (view === 'log') renderLog(main);
+    else if (view === 'settings') renderSettings(main);
+    else renderNow(main);
+    renderClock();
+    Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function (b) {
+      if (b.getAttribute('data-view') === view) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
+  }
+
+  function setView(v) {
+    view = v;
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function (b) {
+    b.addEventListener('click', function () { setView(b.getAttribute('data-view')); });
+  });
+
+  // Keep "due now" and "earliest next" current while the app sits open.
+  setInterval(function () {
+    if (document.hidden) return;
+    if (view === 'now' && !sheetOpen) render(); else renderClock();
+  }, 20000);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && !sheetOpen) { if (view !== 'settings') render(); else renderClock(); }
+  });
+  if (window.matchMedia) {
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (mq.addEventListener) mq.addEventListener('change', applyTheme);
+  }
+
+  load();
+  applyTheme();
+  render();
+  checkSetupLink();
+  window.addEventListener('hashchange', checkSetupLink);
+
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('sw.js').catch(function () { /* offline use needs this; the app still works online */ });
+  }
+})();

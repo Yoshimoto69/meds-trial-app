@@ -1,0 +1,491 @@
+/* Meds: dose timing and totals. Pure functions only: no DOM, no storage, no network.
+   Every limit is either a positive number or null ("not set"). Nothing here invents a limit. */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.MedsLogic = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  var MIN = 60000, H = 3600000, DAY = 24 * H;
+  // How scheduled doses behave around their set time.
+  var SLOT = { dueBefore: 30 * MIN, overdueAfter: 60 * MIN, matchBefore: 3 * H, matchAfter: 6 * H };
+  var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  /* ---------- numbers and formatting ---------- */
+
+  // A positive number, or null. Blank, zero, negative and junk all mean "not set".
+  function num(v) {
+    if (v === null || v === undefined || v === '') return null;
+    var n = typeof v === 'number' ? v : parseFloat(String(v).replace(',', '.'));
+    return isFinite(n) && n > 0 ? n : null;
+  }
+
+  function fmtNum(n) {
+    var r = Math.round(n * 100) / 100;
+    var parts = String(r).split('.');
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return parts.join('.');
+  }
+
+  function fmtTime(t) {
+    var d = new Date(t), h = d.getHours(), m = d.getMinutes();
+    return ((h % 12) || 12) + ':' + (m < 10 ? '0' : '') + m + (h < 12 ? ' am' : ' pm');
+  }
+
+  function dayStart(t, offsetDays) {
+    var d = new Date(t);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate() + (offsetDays || 0)).getTime();
+  }
+
+  function fmtDay(t, withYear) {
+    var d = new Date(t);
+    return DAYS[d.getDay()] + ' ' + d.getDate() + ' ' + MONTHS[d.getMonth()] + (withYear ? ' ' + d.getFullYear() : '');
+  }
+
+  // A time, with the day added when it is not the same day as ref.
+  function fmtWhen(t, ref) {
+    var a = dayStart(t), b = dayStart(ref);
+    if (a === b) return fmtTime(t);
+    if (a === dayStart(ref, -1)) return 'yesterday ' + fmtTime(t);
+    if (a === dayStart(ref, 1)) return 'tomorrow ' + fmtTime(t);
+    return fmtDay(t) + ' ' + fmtTime(t);
+  }
+
+  function fmtDur(ms) {
+    var mins = Math.max(0, Math.round(ms / MIN));
+    if (mins < 60) return mins + ' min';
+    var h = Math.floor(mins / 60), m = mins % 60;
+    return h + ' h' + (m ? ' ' + m + ' min' : '');
+  }
+
+  function fmtQty(q, unit) {
+    unit = unit || 'tablet';
+    return fmtNum(q) + ' ' + unit + (q === 1 ? '' : 's');
+  }
+
+  function medLabel(med) {
+    return med.name + (med.strength ? ' ' + med.strength : '');
+  }
+
+  /* ---------- settings ---------- */
+
+  function normaliseMed(raw, i) {
+    raw = raw || {};
+    var doses = (Array.isArray(raw.doses) ? raw.doses : String(raw.doses || '').split(/[,\s]+/))
+      .map(num).filter(function (n) { return n !== null; });
+    doses = doses.filter(function (n, k) { return doses.indexOf(n) === k; }).sort(function (a, b) { return a - b; });
+    var times = (Array.isArray(raw.times) ? raw.times : String(raw.times || '').split(/[,\s]+/))
+      .map(function (s) {
+        var m = /^(\d{1,2}):(\d{2})$/.exec(String(s).trim());
+        if (!m || +m[1] > 23 || +m[2] > 59) return null;
+        return (m[1].length < 2 ? '0' : '') + m[1] + ':' + m[2];
+      }).filter(Boolean);
+    times = times.filter(function (s, k) { return times.indexOf(s) === k; }).sort();
+    return {
+      id: String(raw.id || ('m' + i + '-' + Math.random().toString(36).slice(2, 8))),
+      name: String(raw.name || '').trim() || 'Medicine',
+      strength: String(raw.strength || '').trim(),
+      unit: String(raw.unit || '').trim() || 'tablet',
+      doses: doses.length ? doses : [1],   // button sizes only, not a limit
+      times: times,                         // "HH:MM" set times; empty means as needed
+      minGapH: num(raw.minGapH),
+      maxPer24: num(raw.maxPer24),
+      paraMg: num(raw.paraMg),              // mg of paracetamol in one unit
+      opioid: !!raw.opioid,
+      activeH: num(raw.activeH),            // "still active" flag shown on other opioids
+      caution: String(raw.caution || '').trim(),
+      archived: !!raw.archived
+    };
+  }
+
+  function normaliseConfig(raw) {
+    raw = raw || {};
+    var seen = {};
+    var meds = (Array.isArray(raw.meds) ? raw.meds : []).map(normaliseMed).filter(function (m) {
+      if (seen[m.id]) return false;
+      seen[m.id] = true;
+      return true;
+    });
+    return { v: 1, meds: meds, paraLimitMg: num(raw.paraLimitMg), opioidGapH: num(raw.opioidGapH) };
+  }
+
+  function normaliseEntry(raw) {
+    raw = raw || {};
+    var t = Number(raw.t);
+    if (!isFinite(t)) throw new Error('Entry has no valid time');
+    var doses = {};
+    Object.keys(raw.doses || {}).forEach(function (id) {
+      var q = num(raw.doses[id]);
+      if (q !== null) doses[id] = q;
+    });
+    var bowels = null;
+    if (raw.bowels === 'none') bowels = 'none';
+    else if (num(raw.bowels) !== null && +raw.bowels >= 1 && +raw.bowels <= 7) bowels = Math.round(+raw.bowels);
+    var pain = null;
+    if (raw.pain !== null && raw.pain !== undefined && raw.pain !== '' && isFinite(+raw.pain) && +raw.pain >= 0 && +raw.pain <= 10) pain = Math.round(+raw.pain);
+    return {
+      id: String(raw.id || ('e' + t + '-' + Math.random().toString(36).slice(2, 8))),
+      t: t, doses: doses, bowels: bowels, pain: pain, note: String(raw.note || '')
+    };
+  }
+
+  function findMed(config, id) {
+    for (var i = 0; i < config.meds.length; i++) if (config.meds[i].id === id) return config.meds[i];
+    return null;
+  }
+
+  /* ---------- doses ---------- */
+
+  // One row per medicine per log entry, oldest first.
+  function flatDoses(entries) {
+    var out = [];
+    entries.forEach(function (e) {
+      Object.keys(e.doses || {}).forEach(function (id) {
+        var q = Number(e.doses[id]);
+        if (q > 0) out.push({ t: e.t, medId: id, qty: q, entryId: e.id });
+      });
+    });
+    return out.sort(function (a, b) { return a.t - b.t; });
+  }
+
+  /* Doses at or before T. When re-checking a dose that is already in the log (`exclude`),
+     that dose is left out, and so is anything logged in the same minute but after it:
+     a later tap must not make an earlier one look too soon. Other medicines in the
+     same log row always count, because they were taken together. */
+  function dosesBefore(entries, T, exclude) {
+    var flat = flatDoses(entries), selfAt = -1;
+    if (exclude) {
+      for (var i = 0; i < flat.length; i++) {
+        if (flat[i].entryId === exclude.entryId && flat[i].medId === exclude.medId) { selfAt = i; break; }
+      }
+    }
+    return flat.filter(function (d, i) {
+      if (d.t > T || i === selfAt) return false;
+      if (selfAt >= 0 && d.t === T && i > selfAt && d.entryId !== exclude.entryId) return false;
+      return true;
+    });
+  }
+
+  function lastDose(doses, medId) {
+    for (var i = doses.length - 1; i >= 0; i--) if (doses[i].medId === medId) return doses[i];
+    return null;
+  }
+
+  // Rolling window: later than T minus 24 h, up to and including T.
+  function inWindow(d, T) { return d.t > T - DAY && d.t <= T; }
+
+  function total24(doses, medId, T) {
+    return doses.reduce(function (s, d) { return d.medId === medId && inWindow(d, T) ? s + d.qty : s; }, 0);
+  }
+
+  function paraItems(config, doses, T) {
+    var out = [];
+    doses.forEach(function (d) {
+      var m = findMed(config, d.medId);
+      if (m && m.paraMg && inWindow(d, T)) out.push({ t: d.t, amt: d.qty * m.paraMg });
+    });
+    return out;
+  }
+
+  function paraTotal24(config, doses, T) {
+    return paraItems(config, doses, T).reduce(function (s, x) { return s + x.amt; }, 0);
+  }
+
+  function maxSet(a, b) {
+    if (a === null) return b;
+    if (b === null) return a;
+    return Math.max(a, b);
+  }
+
+  /* Minimum-gap rules that apply before taking `med`.
+     - Its own minimum gap.
+     - Paracetamol products share their gap: after any paracetamol product, wait the
+       longer of that product's gap and this product's gap.
+     - Opioids: the shared opioid gap applies between two different opioids, either way round. */
+  function gapRules(config, med) {
+    var rules = [];
+    if (med.paraMg) {
+      config.meds.forEach(function (m) {
+        if (!m.paraMg) return;
+        var g = maxSet(m.minGapH, med.minGapH);
+        if (g !== null) rules.push({ from: m, gapH: g, kind: m.id === med.id ? 'own' : 'para' });
+      });
+    } else if (med.minGapH !== null) {
+      rules.push({ from: med, gapH: med.minGapH, kind: 'own' });
+    }
+    if (med.opioid && config.opioidGapH !== null) {
+      config.meds.forEach(function (m) {
+        if (m.opioid && m.id !== med.id) rules.push({ from: m, gapH: config.opioidGapH, kind: 'opioid' });
+      });
+    }
+    return rules;
+  }
+
+  /* Warnings for taking `qty` of a medicine at time T. Never blocks: the caller decides.
+     `exclude` = {entryId, medId} when re-checking a dose already in the log. */
+  function check(config, entries, medId, qty, T, exclude) {
+    var med = findMed(config, medId);
+    if (!med) return [];
+    var doses = dosesBefore(entries, T, exclude);
+    var out = [];
+
+    gapRules(config, med).forEach(function (r) {
+      var last = lastDose(doses, r.from.id);
+      if (!last) return;
+      var until = last.t + r.gapH * H;
+      if (T >= until) return;
+      var ago = fmtDur(T - last.t), at = fmtWhen(last.t, T), gap = fmtNum(r.gapH) + ' h', text;
+      if (r.kind === 'opioid') {
+        text = 'Only ' + ago + ' since ' + medLabel(r.from) + ' (' + at + '). Keep at least ' + gap +
+          ' between opioids. Earliest: ' + fmtWhen(until, T) + '.';
+      } else if (r.kind === 'para') {
+        text = 'Too soon: ' + medLabel(r.from) + ' also contains paracetamol and was taken ' + ago + ' ago (' + at +
+          '). Minimum gap ' + gap + '. Earliest: ' + fmtWhen(until, T) + '.';
+      } else {
+        text = 'Too soon: last ' + medLabel(med) + ' was ' + ago + ' ago (' + at + '). Minimum gap ' + gap +
+          '. Earliest: ' + fmtWhen(until, T) + '.';
+      }
+      out.push({ code: r.kind === 'opioid' ? 'opioid-gap' : 'too-soon', kind: r.kind, fromId: r.from.id, lastT: last.t, gapH: r.gapH, until: until, text: text });
+    });
+
+    if (med.maxPer24 !== null) {
+      var tot = total24(doses, medId, T);
+      if (tot + qty > med.maxPer24) {
+        out.push({
+          code: 'over-max', total: tot, qty: qty, max: med.maxPer24,
+          text: 'Over the 24-hour limit: ' + fmtNum(tot) + ' in the last 24 h + ' + fmtNum(qty) + ' = ' + fmtNum(tot + qty) +
+            '. Limit is ' + fmtQty(med.maxPer24, med.unit) + '.'
+        });
+      }
+    }
+
+    if (med.paraMg && config.paraLimitMg !== null) {
+      var mg = paraTotal24(config, doses, T), add = qty * med.paraMg;
+      if (mg + add > config.paraLimitMg) {
+        out.push({
+          code: 'over-para', total: mg, add: add, max: config.paraLimitMg,
+          text: 'Over the paracetamol limit: ' + fmtNum(mg) + ' mg in the last 24 h + ' + fmtNum(add) + ' mg = ' + fmtNum(mg + add) +
+            ' mg. Limit is ' + fmtNum(config.paraLimitMg) + ' mg across all brands.'
+        });
+      }
+    }
+
+    if (med.caution) out.push({ code: 'caution', text: med.caution });
+    return out;
+  }
+
+  // Warnings for each dose already in a log entry, judged at the entry's own time.
+  function entryWarnings(config, entries, entry) {
+    var out = [];
+    Object.keys(entry.doses || {}).forEach(function (id) {
+      check(config, entries, id, entry.doses[id], entry.t, { entryId: entry.id, medId: id }).forEach(function (w) {
+        if (w.code !== 'caution') out.push(w);
+      });
+    });
+    return out;
+  }
+
+  // Earliest time `add` more fits under `max`, given what is in the 24 h window at `now`.
+  function whenFits(items, add, max) {
+    if (add > max) return Infinity;
+    var sum = items.reduce(function (s, x) { return s + x.amt; }, 0);
+    if (sum + add <= max) return -Infinity;
+    items = items.slice().sort(function (a, b) { return a.t - b.t; });
+    for (var i = 0; i < items.length; i++) {
+      sum -= items[i].amt;
+      if (sum + add <= max + 1e-9) return items[i].t + DAY;
+    }
+    return Infinity;
+  }
+
+  /* Earliest next time for a medicine, for its smallest dose button.
+     known:false means no gap and no limit is set, so there is nothing to work from. */
+  function earliestNext(config, entries, medId, now) {
+    var med = findMed(config, medId);
+    if (!med) return { known: false };
+    var doses = dosesBefore(entries, now);
+    var minQty = Math.min.apply(null, med.doses);
+    var rules = 0, best = null;
+    function consider(c) { if (!best || c.t > best.t) best = c; }
+
+    gapRules(config, med).forEach(function (r) {
+      rules++;
+      var last = lastDose(doses, r.from.id);
+      if (last) consider({ t: last.t + r.gapH * H, reason: r.kind, gapH: r.gapH, fromId: r.from.id });
+    });
+    if (med.maxPer24 !== null) {
+      rules++;
+      var own = doses.filter(function (d) { return d.medId === medId && inWindow(d, now); })
+        .map(function (d) { return { t: d.t, amt: d.qty }; });
+      consider({ t: whenFits(own, minQty, med.maxPer24), reason: 'max', max: med.maxPer24 });
+    }
+    if (med.paraMg && config.paraLimitMg !== null) {
+      rules++;
+      consider({ t: whenFits(paraItems(config, doses, now), minQty * med.paraMg, config.paraLimitMg), reason: 'para-limit', max: config.paraLimitMg });
+    }
+    if (!rules) return { known: false };
+    if (!best || best.t <= now) return { known: true, ready: true, t: now, reason: null };
+    return { known: true, ready: false, never: best.t === Infinity, t: best.t, reason: best.reason, gapH: best.gapH, fromId: best.fromId, max: best.max };
+  }
+
+  // Other opioids that are flagged as still active while this one is on screen.
+  function activeNotes(config, entries, medId, now) {
+    var med = findMed(config, medId);
+    if (!med || !med.opioid) return [];
+    var doses = dosesBefore(entries, now), out = [];
+    config.meds.forEach(function (m) {
+      if (m.id === medId || !m.opioid || m.activeH === null) return;
+      var last = lastDose(doses, m.id);
+      if (last && now < last.t + m.activeH * H) out.push({ med: m, takenT: last.t, until: last.t + m.activeH * H });
+    });
+    return out;
+  }
+
+  /* ---------- scheduled doses ---------- */
+
+  function slotTime(now, offsetDays, hhmm) {
+    var d = new Date(now), p = hhmm.split(':');
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate() + offsetDays, +p[0], +p[1]).getTime();
+  }
+
+  /* Yesterday's, today's and tomorrow's set times with a state each:
+     taken, upcoming, due (30 min before to 60 min after), overdue (to 6 h after), missed. */
+  function slots(config, entries, now) {
+    var doses = flatDoses(entries), out = [];
+    config.meds.forEach(function (med) {
+      if (med.archived || !med.times.length) return;
+      var occ = [];
+      [-1, 0, 1].forEach(function (off) {
+        med.times.forEach(function (hm) { occ.push(slotTime(now, off, hm)); });
+      });
+      occ.sort(function (a, b) { return a - b; });
+      var taken = {};
+      doses.forEach(function (d) {
+        if (d.medId !== med.id || d.t > now) return;
+        var bestI = -1, bestDiff = Infinity;
+        occ.forEach(function (S, i) {
+          if (d.t < S - SLOT.matchBefore || d.t > S + SLOT.matchAfter) return;
+          var diff = Math.abs(d.t - S);
+          if (diff < bestDiff) { bestDiff = diff; bestI = i; }
+        });
+        if (bestI >= 0) taken[bestI] = d;
+      });
+      occ.forEach(function (S, i) {
+        var state;
+        if (taken[i]) state = 'taken';
+        else if (now < S - SLOT.dueBefore) state = 'upcoming';
+        else if (now <= S + SLOT.overdueAfter) state = 'due';
+        else if (now <= S + SLOT.matchAfter) state = 'overdue';
+        else state = 'missed';
+        out.push({ medId: med.id, t: S, state: state, dose: taken[i] || null });
+      });
+    });
+    return out.sort(function (a, b) { return a.t - b.t; });
+  }
+
+  function dueNow(config, entries, now) {
+    return slots(config, entries, now).filter(function (s) { return s.state === 'due' || s.state === 'overdue'; });
+  }
+
+  function nextUp(config, entries, now) {
+    var up = slots(config, entries, now).filter(function (s) { return s.state === 'upcoming'; });
+    return up.length ? up[0] : null;
+  }
+
+  /* ---------- sharing ---------- */
+
+  function entryText(config, e) {
+    var parts = [];
+    config.meds.forEach(function (m) {
+      if (e.doses && e.doses[m.id]) parts.push(medLabel(m) + ' x' + fmtNum(e.doses[m.id]));
+    });
+    Object.keys(e.doses || {}).forEach(function (id) {
+      if (!findMed(config, id)) parts.push('(removed medicine) x' + fmtNum(e.doses[id]));
+    });
+    if (e.pain !== null && e.pain !== undefined) parts.push('pain ' + e.pain + '/10');
+    if (e.bowels === 'none') parts.push('bowels: none');
+    else if (e.bowels) parts.push('bowels: type ' + e.bowels);
+    if (e.note) parts.push('note: ' + e.note.replace(/\s+/g, ' ').trim());
+    return parts.join('; ');
+  }
+
+  function totalsLines(config, entries, now) {
+    var doses = dosesBefore(entries, now), lines = [];
+    config.meds.forEach(function (m) {
+      var tot = total24(doses, m.id, now);
+      if (m.archived && !tot) return;
+      lines.push(medLabel(m) + ': ' + fmtQty(tot, m.unit) + ' (24 h max ' + (m.maxPer24 === null ? 'not set' : fmtNum(m.maxPer24)) + ')');
+    });
+    if (config.meds.some(function (m) { return m.paraMg; })) {
+      lines.push('Paracetamol, all brands: ' + fmtNum(paraTotal24(config, doses, now)) + ' mg of ' +
+        (config.paraLimitMg === null ? 'limit not set' : fmtNum(config.paraLimitMg) + ' mg'));
+    }
+    return lines;
+  }
+
+  // Plain text for today and the two days before it, oldest first.
+  function buildCopyText(config, entries, now, days) {
+    days = days || 3;
+    var first = dayStart(now, -(days - 1));
+    var lines = ['Meds log: ' + fmtDay(first) + ' to ' + fmtDay(now, true), ''];
+    for (var i = 0; i < days; i++) {
+      var from = dayStart(first, i), to = dayStart(first, i + 1);
+      lines.push(fmtDay(from));
+      var rows = entries.filter(function (e) { return e.t >= from && e.t < to; })
+        .sort(function (a, b) { return a.t - b.t; });
+      if (!rows.length) lines.push('  (nothing logged)');
+      rows.forEach(function (e) { lines.push('  ' + fmtTime(e.t) + '  ' + entryText(config, e)); });
+      lines.push('');
+    }
+    lines.push('Last 24 hours (to ' + fmtTime(now) + ' ' + fmtDay(now) + '):');
+    totalsLines(config, entries, now).forEach(function (l) { lines.push('  ' + l); });
+    return lines.join('\n');
+  }
+
+  /* ---------- setup link and backup ---------- */
+
+  function b64uEncode(str) {
+    var bytes = new TextEncoder().encode(str), bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64uDecode(s) {
+    s = String(s).replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    var bin = atob(s), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+
+  function encodeSetup(config) { return b64uEncode(JSON.stringify(normaliseConfig(config))); }
+
+  function decodeSetup(s) {
+    var cfg = normaliseConfig(JSON.parse(b64uDecode(s)));
+    if (!cfg.meds.length) throw new Error('No medicines in setup link');
+    return cfg;
+  }
+
+  function parseBackup(text) {
+    var obj = JSON.parse(text);
+    if (!obj || obj.app !== 'meds' || !obj.config || !Array.isArray(obj.entries)) throw new Error('Not a Meds backup file');
+    return { config: normaliseConfig(obj.config), entries: obj.entries.map(normaliseEntry) };
+  }
+
+  function makeBackup(config, entries, now) {
+    return JSON.stringify({ app: 'meds', v: 1, saved: new Date(now).toISOString(), config: config, entries: entries }, null, 1);
+  }
+
+  return {
+    MIN: MIN, H: H, DAY: DAY, SLOT: SLOT,
+    num: num, fmtNum: fmtNum, fmtTime: fmtTime, fmtDay: fmtDay, fmtWhen: fmtWhen, fmtDur: fmtDur, fmtQty: fmtQty,
+    medLabel: medLabel, dayStart: dayStart,
+    normaliseMed: normaliseMed, normaliseConfig: normaliseConfig, normaliseEntry: normaliseEntry, findMed: findMed,
+    flatDoses: flatDoses, dosesBefore: dosesBefore, lastDose: lastDose, total24: total24, paraTotal24: paraTotal24,
+    gapRules: gapRules, check: check, entryWarnings: entryWarnings, whenFits: whenFits, earliestNext: earliestNext,
+    activeNotes: activeNotes, slots: slots, dueNow: dueNow, nextUp: nextUp,
+    entryText: entryText, totalsLines: totalsLines, buildCopyText: buildCopyText,
+    encodeSetup: encodeSetup, decodeSetup: decodeSetup, parseBackup: parseBackup, makeBackup: makeBackup
+  };
+});

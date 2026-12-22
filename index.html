@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#1b7f3b">
+<meta name="robots" content="noindex">
+<meta name="description" content="Private medication log. Everything stays on this device.">
+<title>Meds</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <h1>Meds</h1>
+  <div id="clock" class="clock"></div>
+</header>
+<main id="main"></main>
+<nav class="tabs" aria-label="Screens">
+  <button type="button" data-view="now">Now</button>
+  <button type="button" data-view="log">Log</button>
+  <button type="button" data-view="settings">Settings</button>
+</nav>
+<div id="sheet" class="sheet" hidden></div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<noscript><p class="noscript">Meds needs JavaScript turned on.</p></noscript>
+<script src="logic.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

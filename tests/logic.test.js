@@ -1,0 +1,299 @@
+// Run with: node --test tests/logic.test.js
+// All medicines here are made up for testing. No real list lives in this repository.
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const L = require('../logic.js');
+
+const H = L.H, MIN = L.MIN;
+const at = (h, m, dayOffset) => new Date(2026, 2, 10 + (dayOffset || 0), h, m || 0).getTime();
+
+const config = L.normaliseConfig({
+  paraLimitMg: 4000,
+  opioidGapH: 2,
+  meds: [
+    { id: 'pa', name: 'Para A', strength: '500 mg', doses: [1, 2], minGapH: 4, maxPer24: 8, paraMg: 500 },
+    { id: 'pb', name: 'Para B', strength: '650 mg', doses: [2], minGapH: 6, maxPer24: 6, paraMg: 650 },
+    { id: 'oa', name: 'Opioid A', doses: [1, 2], minGapH: 3, opioid: true },
+    { id: 'ob', name: 'Opioid B', doses: [1], times: ['21:00'], maxPer24: 1, opioid: true, activeH: 8 },
+    { id: 'lo', name: 'Log only', caution: 'Check first' }
+  ]
+});
+
+let n = 0;
+const dose = (medId, qty, t) => ({ id: 'e' + (++n), t, doses: { [medId]: qty }, bowels: null, pain: null, note: '' });
+const codes = (w) => w.map((x) => x.code).sort();
+
+test('blank, zero, negative and junk all mean "not set"', () => {
+  for (const v of [null, undefined, '', 0, -3, 'abc', NaN]) assert.equal(L.num(v), null);
+  assert.equal(L.num('4'), 4);
+  assert.equal(L.num('1,5'), 1.5);
+});
+
+test('missing limits stay missing: nothing is filled in', () => {
+  const c = L.normaliseConfig({ meds: [{ id: 'x', name: 'X' }] });
+  assert.equal(c.paraLimitMg, null);
+  assert.equal(c.opioidGapH, null);
+  const m = c.meds[0];
+  assert.deepEqual([m.minGapH, m.maxPer24, m.paraMg, m.activeH], [null, null, null, null]);
+  assert.deepEqual(m.times, []);
+});
+
+test('rolling 24 h window: a dose exactly 24 h old has dropped out', () => {
+  const now = at(12);
+  const entries = [dose('pa', 2, now - 24 * H), dose('pa', 1, now - 24 * H + MIN), dose('pa', 2, now), dose('pa', 2, now + MIN)];
+  const doses = L.dosesBefore(entries, now);
+  assert.equal(L.total24(doses, 'pa', now), 3);
+});
+
+test('paracetamol total adds every brand in mg', () => {
+  const now = at(20);
+  const entries = [dose('pa', 2, at(8)), dose('pb', 2, at(14)), dose('oa', 2, at(15))];
+  assert.equal(L.paraTotal24(config, L.dosesBefore(entries, now), now), 2 * 500 + 2 * 650);
+});
+
+test('own minimum gap: warns one minute early, clear at exactly the gap', () => {
+  const entries = [dose('oa', 1, at(8))];
+  assert.deepEqual(codes(L.check(config, entries, 'oa', 1, at(10, 59))), ['too-soon']);
+  assert.deepEqual(codes(L.check(config, entries, 'oa', 1, at(11, 0))), []);
+});
+
+test('paracetamol gap applies across brands, using the longer gap', () => {
+  // A (4 h) then B (6 h): B must wait 6 h.
+  let entries = [dose('pa', 2, at(8))];
+  let w = L.check(config, entries, 'pb', 2, at(13, 59));
+  assert.deepEqual(codes(w), ['too-soon']);
+  assert.equal(w[0].kind, 'para');
+  assert.equal(w[0].until, at(14));
+  assert.deepEqual(L.check(config, entries, 'pb', 2, at(14)), []);
+  // A then A: 4 h.
+  assert.deepEqual(L.check(config, entries, 'pa', 1, at(12)), []);
+  assert.deepEqual(codes(L.check(config, entries, 'pa', 1, at(11, 59))), ['too-soon']);
+  // B (6 h) then A (4 h): A must still wait 6 h.
+  entries = [dose('pb', 2, at(8))];
+  assert.deepEqual(codes(L.check(config, entries, 'pa', 1, at(13))), ['too-soon']);
+  assert.deepEqual(L.check(config, entries, 'pa', 1, at(14)), []);
+});
+
+test('paracetamol gap with one gap not set uses the one that is set; none set means no gap warning', () => {
+  const c = L.normaliseConfig({
+    paraLimitMg: 4000,
+    meds: [{ id: 'a', name: 'A', paraMg: 500, minGapH: 4 }, { id: 'b', name: 'B', paraMg: 500 }, { id: 'c', name: 'C', paraMg: 500 }]
+  });
+  assert.deepEqual(codes(L.check(c, [dose('a', 1, at(8))], 'b', 1, at(10))), ['too-soon']);
+  assert.deepEqual(codes(L.check(c, [dose('b', 1, at(8))], 'a', 1, at(10))), ['too-soon']);
+  assert.deepEqual(L.check(c, [dose('b', 1, at(8))], 'c', 1, at(8, 5)), []);
+});
+
+test('opioid gap applies both ways round and is not applied when not set', () => {
+  let entries = [dose('ob', 1, at(21))];
+  let w = L.check(config, entries, 'oa', 1, at(22, 59));
+  assert.deepEqual(codes(w), ['opioid-gap']);
+  assert.equal(w[0].until, at(23));
+  assert.deepEqual(L.check(config, entries, 'oa', 1, at(23)), []);
+  entries = [dose('oa', 1, at(20))];
+  assert.deepEqual(codes(L.check(config, entries, 'ob', 1, at(21))), ['opioid-gap']);
+  assert.deepEqual(L.check(config, entries, 'ob', 1, at(22)), []);
+  const noGap = Object.assign({}, config, { opioidGapH: null });
+  assert.deepEqual(L.check(noGap, entries, 'ob', 1, at(20, 1)), []);
+});
+
+test('24 h limit per medicine: at the limit is fine, over it warns', () => {
+  const entries = [dose('pa', 2, at(0)), dose('pa', 2, at(4)), dose('pa', 2, at(8))];
+  assert.deepEqual(L.check(config, entries, 'pa', 2, at(12)), []);
+  const w = L.check(config, entries.concat(dose('pa', 2, at(12))), 'pa', 1, at(16));
+  // The ninth tablet is over this medicine's limit, and also takes paracetamol past 4,000 mg.
+  assert.deepEqual(codes(w), ['over-max', 'over-para']);
+  assert.equal(w.find((x) => x.code === 'over-max').total, 8);
+});
+
+test('24 h limit not set: never warns about a total, however large', () => {
+  const entries = [];
+  for (let i = 0; i < 7; i++) entries.push(dose('oa', 2, at(0) + i * 3 * H));
+  assert.deepEqual(L.check(config, entries, 'oa', 2, at(21)), []);
+});
+
+test('paracetamol limit is shared: exactly 4,000 mg is fine, over it warns', () => {
+  // 2 x 650 at 00:00, 06:00 and 12:00 = 3,900 mg
+  const entries = [dose('pb', 2, at(0)), dose('pb', 2, at(6)), dose('pb', 2, at(12))];
+  let w = L.check(config, entries, 'pa', 1, at(18));
+  assert.deepEqual(codes(w), ['over-para']);
+  assert.equal(w[0].total + w[0].add, 4400);
+  // 7 x 500 = 3,500 mg, one more 500 mg makes exactly 4,000
+  const seven = [dose('pa', 2, at(0)), dose('pa', 2, at(4)), dose('pa', 2, at(8)), dose('pa', 1, at(12))];
+  assert.deepEqual(L.check(config, seven, 'pa', 1, at(16)), []);
+  assert.deepEqual(codes(L.check(config, seven, 'pa', 2, at(16))), ['over-max', 'over-para']);
+  const noLimit = Object.assign({}, config, { paraLimitMg: null });
+  assert.deepEqual(L.check(noLimit, entries, 'pa', 1, at(18)), []);
+});
+
+test('a caution note always comes up, and several warnings can stack', () => {
+  assert.deepEqual(codes(L.check(config, [], 'lo', 1, at(9))), ['caution']);
+  const entries = [dose('ob', 1, at(21)), dose('oa', 2, at(21, 30))];
+  assert.deepEqual(codes(L.check(config, entries, 'ob', 1, at(21, 45))), ['opioid-gap', 'over-max']);
+});
+
+test('earliest next: "not set" when there is no gap and no limit', () => {
+  assert.deepEqual(L.earliestNext(config, [dose('lo', 1, at(8))], 'lo', at(9)), { known: false });
+});
+
+test('earliest next: now when nothing stands in the way', () => {
+  const r = L.earliestNext(config, [], 'oa', at(9));
+  assert.equal(r.known, true);
+  assert.equal(r.ready, true);
+});
+
+test('earliest next: from the minimum gap', () => {
+  const r = L.earliestNext(config, [dose('oa', 2, at(8))], 'oa', at(9));
+  assert.equal(r.ready, false);
+  assert.equal(r.t, at(11));
+  assert.equal(r.reason, 'own');
+});
+
+test('earliest next: from another paracetamol brand', () => {
+  const r = L.earliestNext(config, [dose('pb', 2, at(8))], 'pa', at(9));
+  assert.equal(r.t, at(14));
+  assert.equal(r.reason, 'para');
+  assert.equal(r.fromId, 'pb');
+});
+
+test('earliest next: from another opioid', () => {
+  const r = L.earliestNext(config, [dose('ob', 1, at(21))], 'oa', at(21, 10));
+  assert.equal(r.t, at(23));
+  assert.equal(r.reason, 'opioid');
+});
+
+test('earliest next: when the 24 h limit is full, it is when the oldest dose drops out', () => {
+  const r = L.earliestNext(config, [dose('ob', 1, at(21))], 'ob', at(22));
+  assert.equal(r.t, at(21, 0, 1));
+  assert.equal(r.reason, 'max');
+  const entries = [dose('pa', 2, at(0)), dose('pa', 2, at(4)), dose('pa', 2, at(8)), dose('pa', 2, at(12))];
+  const r2 = L.earliestNext(config, entries, 'pa', at(17));
+  assert.equal(r2.t, at(0, 0, 1));
+  assert.equal(r2.reason, 'max');
+});
+
+test('earliest next: from the shared paracetamol limit', () => {
+  const entries = [dose('pb', 2, at(0)), dose('pb', 2, at(6)), dose('pb', 2, at(12))];
+  const r = L.earliestNext(config, entries, 'pa', at(19));
+  assert.equal(r.reason, 'para-limit');
+  assert.equal(r.t, at(0, 0, 1));
+});
+
+test('earliest next: takes the latest of every rule that applies', () => {
+  const entries = [dose('oa', 1, at(20, 30)), dose('ob', 1, at(21))];
+  const r = L.earliestNext(config, entries, 'oa', at(21, 5));
+  assert.equal(r.t, at(23, 30));
+  assert.equal(r.reason, 'own');
+});
+
+test('earliest next: a dose bigger than the limit is flagged as never fitting', () => {
+  const c = L.normaliseConfig({ meds: [{ id: 'x', name: 'X', doses: [2], maxPer24: 1 }] });
+  const r = L.earliestNext(c, [], 'x', at(9));
+  assert.equal(r.never, true);
+});
+
+test('"still active" shows on the other opioid for the set number of hours only', () => {
+  const entries = [dose('ob', 1, at(21))];
+  const notes = L.activeNotes(config, entries, 'oa', at(23));
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].med.id, 'ob');
+  assert.equal(notes[0].takenT, at(21));
+  assert.equal(L.activeNotes(config, entries, 'oa', at(4, 59, 1)).length, 1);
+  assert.equal(L.activeNotes(config, entries, 'oa', at(5, 0, 1)).length, 0);
+  assert.equal(L.activeNotes(config, entries, 'ob', at(23)).length, 0);
+  assert.equal(L.activeNotes(config, entries, 'pa', at(23)).length, 0);
+});
+
+test('scheduled dose: upcoming, due, overdue, missed, taken', () => {
+  const state = (entries, now) => L.slots(config, entries, now).find((s) => s.t === at(21)).state;
+  assert.equal(state([], at(20, 29)), 'upcoming');
+  assert.equal(state([], at(20, 30)), 'due');
+  assert.equal(state([], at(22, 0)), 'due');
+  assert.equal(state([], at(22, 1)), 'overdue');
+  assert.equal(state([], at(3, 1, 1)), 'missed');
+  assert.equal(state([dose('ob', 1, at(21, 20))], at(21, 30)), 'taken');
+  assert.equal(state([dose('ob', 1, at(18, 30))], at(21)), 'taken');
+  // Last night's dose does not count for tonight.
+  assert.equal(state([dose('ob', 1, at(21, 0, -1))], at(21)), 'due');
+});
+
+test('due now and next up', () => {
+  assert.equal(L.dueNow(config, [], at(12)).length, 0);
+  assert.equal(L.nextUp(config, [], at(12)).t, at(21));
+  const due = L.dueNow(config, [], at(21, 5));
+  assert.equal(due.length, 1);
+  assert.equal(due[0].medId, 'ob');
+  assert.equal(L.dueNow(config, [dose('ob', 1, at(21, 2))], at(21, 5)).length, 0);
+  assert.equal(L.nextUp(config, [dose('ob', 1, at(21, 2))], at(21, 5)).t, at(21, 0, 1));
+});
+
+test('log rows are flagged from their own time, including two brands in one row', () => {
+  const a = dose('oa', 1, at(8)), b = dose('oa', 1, at(9)), c = dose('oa', 1, at(13));
+  const entries = [a, b, c];
+  assert.deepEqual(L.entryWarnings(config, entries, a), []);
+  assert.deepEqual(codes(L.entryWarnings(config, entries, b)), ['too-soon']);
+  assert.deepEqual(L.entryWarnings(config, entries, c), []);
+  const both = { id: 'both', t: at(8), doses: { pa: 2, pb: 2 }, bowels: null, pain: null, note: '' };
+  assert.deepEqual(codes(L.entryWarnings(config, [both], both)), ['too-soon', 'too-soon']);
+});
+
+test('two taps in the same minute: only the second one is flagged', () => {
+  const first = dose('pa', 2, at(19, 10)), second = dose('pb', 2, at(19, 10));
+  const entries = [first, second];
+  assert.deepEqual(L.entryWarnings(config, entries, first), []);
+  assert.deepEqual(codes(L.entryWarnings(config, entries, second)), ['too-soon']);
+});
+
+test('copy text covers today and the two days before, oldest first, with totals', () => {
+  const now = at(20);
+  const entries = [
+    dose('pa', 2, at(9, 0, -3)),
+    dose('oa', 1, at(9, 0, -2)),
+    { id: 'n1', t: at(10, 15, -1), doses: {}, bowels: 4, pain: 6, note: 'after  walk' },
+    dose('pa', 2, at(8)), dose('pb', 2, at(14))
+  ];
+  const text = L.buildCopyText(config, entries, now);
+  const lines = text.split('\n');
+  assert.equal(lines[0], 'Meds log: Sun 8 Mar to Tue 10 Mar 2026');
+  assert.ok(text.indexOf('Sun 8 Mar\n  9:00 am  Opioid A x1') > 0);
+  assert.ok(text.indexOf('  10:15 am  pain 6/10; bowels: type 4; note: after walk') > 0);
+  assert.ok(!/Sat 7 Mar/.test(text));
+  assert.ok(text.indexOf('Para A 500 mg: 2 tablets (24 h max 8)') > 0);
+  assert.ok(text.indexOf('Opioid A: 0 tablets (24 h max not set)') > 0);
+  assert.ok(text.indexOf('Paracetamol, all brands: 2,300 mg of 4,000 mg') > 0);
+  assert.ok(text.indexOf('Sun 8 Mar') < text.indexOf('Tue 10 Mar\n'));
+});
+
+test('setup link text round-trips and rejects junk', () => {
+  const s = L.encodeSetup(config);
+  assert.match(s, /^[A-Za-z0-9_-]+$/);
+  assert.deepEqual(L.decodeSetup(s), config);
+  const odd = L.normaliseConfig({ meds: [{ id: 'u', name: 'Tést – ünïcode', caution: 'naïve ✓' }] });
+  assert.deepEqual(L.decodeSetup(L.encodeSetup(odd)), odd);
+  assert.throws(() => L.decodeSetup('not-a-setup'));
+  assert.throws(() => L.decodeSetup(L.encodeSetup({ meds: [] })));
+});
+
+test('backup round-trips and rejects other files', () => {
+  const entries = [dose('pa', 2, at(8)), { id: 'n', t: at(9), doses: {}, bowels: 'none', pain: 0, note: 'x' }];
+  const back = L.parseBackup(L.makeBackup(config, entries, at(10)));
+  assert.deepEqual(back.config, config);
+  assert.deepEqual(back.entries, entries);
+  assert.throws(() => L.parseBackup('{"hello":1}'));
+  assert.throws(() => L.parseBackup('nope'));
+});
+
+test('formatting', () => {
+  assert.equal(L.fmtTime(at(0, 5)), '12:05 am');
+  assert.equal(L.fmtTime(at(12, 0)), '12:00 pm');
+  assert.equal(L.fmtTime(at(19, 30)), '7:30 pm');
+  assert.equal(L.fmtDur(59 * MIN), '59 min');
+  assert.equal(L.fmtDur(130 * MIN), '2 h 10 min');
+  assert.equal(L.fmtDur(4 * H), '4 h');
+  assert.equal(L.fmtNum(4000), '4,000');
+  assert.equal(L.fmtNum(1330.5), '1,330.5');
+  assert.equal(L.fmtQty(1), '1 tablet');
+  assert.equal(L.fmtQty(2), '2 tablets');
+  assert.equal(L.fmtWhen(at(21, 0, -1), at(8)), 'yesterday 9:00 pm');
+});
