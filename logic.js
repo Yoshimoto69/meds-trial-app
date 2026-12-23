@@ -214,7 +214,9 @@
     if (med.paraMg) {
       config.meds.forEach(function (m) {
         if (!m.paraMg) return;
-        var g = maxSet(m.minGapH, med.minGapH);
+        // After a dose of any paracetamol product, the gap is the one set for the product that was taken.
+        // If that product has no gap set, this medicine's own gap is used.
+        var g = m.minGapH !== null ? m.minGapH : med.minGapH;
         if (g !== null) rules.push({ from: m, gapH: g, kind: m.id === med.id ? 'own' : 'para' });
       });
     } else if (med.minGapH !== null) {

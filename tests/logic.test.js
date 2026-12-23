@@ -58,21 +58,34 @@ test('own minimum gap: warns one minute early, clear at exactly the gap', () => 
   assert.deepEqual(codes(L.check(config, entries, 'oa', 1, at(11, 0))), []);
 });
 
-test('paracetamol gap applies across brands, using the longer gap', () => {
-  // A (4 h) then B (6 h): B must wait 6 h.
+test('paracetamol gap applies across brands, using the gap of the product that was taken', () => {
+  // A (4 h) then B: B waits A's 4 h, not its own 6 h.
   let entries = [dose('pa', 2, at(8))];
-  let w = L.check(config, entries, 'pb', 2, at(13, 59));
+  let w = L.check(config, entries, 'pb', 2, at(11, 59));
   assert.deepEqual(codes(w), ['too-soon']);
   assert.equal(w[0].kind, 'para');
-  assert.equal(w[0].until, at(14));
-  assert.deepEqual(L.check(config, entries, 'pb', 2, at(14)), []);
+  assert.equal(w[0].until, at(12));
+  assert.deepEqual(L.check(config, entries, 'pb', 2, at(12)), []);
+  assert.equal(L.earliestNext(config, entries, 'pb', at(9)).t, at(12));
   // A then A: 4 h.
   assert.deepEqual(L.check(config, entries, 'pa', 1, at(12)), []);
   assert.deepEqual(codes(L.check(config, entries, 'pa', 1, at(11, 59))), ['too-soon']);
-  // B (6 h) then A (4 h): A must still wait 6 h.
+  // B (6 h) then A: A waits B's 6 h, not its own 4 h.
   entries = [dose('pb', 2, at(8))];
-  assert.deepEqual(codes(L.check(config, entries, 'pa', 1, at(13))), ['too-soon']);
+  assert.deepEqual(codes(L.check(config, entries, 'pa', 1, at(13, 59))), ['too-soon']);
   assert.deepEqual(L.check(config, entries, 'pa', 1, at(14)), []);
+  // B then B: 6 h.
+  assert.deepEqual(codes(L.check(config, entries, 'pb', 2, at(13, 59))), ['too-soon']);
+  assert.deepEqual(L.check(config, entries, 'pb', 2, at(14)), []);
+  // Both taken: each runs its own gap, and the later one decides. A at 8 (to 12), B at 9 (to 3 pm).
+  entries = [dose('pa', 2, at(8)), dose('pb', 2, at(9))];
+  assert.equal(L.earliestNext(config, entries, 'pa', at(10)).t, at(15));
+  assert.equal(L.earliestNext(config, entries, 'pb', at(10)).t, at(15));
+  // A product with no gap set gives none of its own: the medicine being taken falls back to its own gap.
+  const c = L.normaliseConfig({ meds: [{ id: 'x', name: 'X', paraMg: 500 }, { id: 'y', name: 'Y', paraMg: 500, minGapH: 5 }] });
+  assert.equal(L.earliestNext(c, [dose('x', 1, at(8))], 'y', at(9)).t, at(13));
+  assert.equal(L.earliestNext(c, [dose('y', 1, at(8))], 'x', at(9)).t, at(13));
+  assert.equal(L.earliestNext(c, [dose('x', 1, at(8))], 'x', at(9)).ready, true);      // nothing set between X and X, and nothing is made up
 });
 
 test('paracetamol gap with one gap not set uses the one that is set; none set means no gap warning', () => {
