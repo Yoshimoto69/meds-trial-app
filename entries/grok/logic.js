@@ -843,6 +843,150 @@
     }
   }
 
+  function paraBudget(config, entries, now) {
+    var doses = dosesBefore(entries, now);
+    var mg = paraTotal24(config, doses, now);
+    var lim = config.paraLimitMg;
+    return {
+      mg: mg,
+      limit: lim,
+      left: lim === null ? null : Math.max(0, lim - mg),
+      over: lim !== null && mg > lim,
+      pct: lim === null ? null : Math.min(100, Math.round((mg / lim) * 1000) / 10)
+    };
+  }
+
+  function otherParaDoses(config, doses, med, now) {
+    if (!med.paraMg) return [];
+    return doses.filter(function (d) {
+      var m = findMed(config, d.medId);
+      return m && m.paraMg && m.id !== med.id && d.t > now - DAY && d.t <= now;
+    });
+  }
+
+  /* Plain-English reason a medicine is available or held. Never invents a missing limit. */
+  function whyThisGap(config, entries, medId, now) {
+    var med = findMed(config, medId);
+    if (!med) return null;
+    var en = earliestNext(config, entries, medId, now);
+    var doses = dosesBefore(entries, now);
+    var last = lastDose(doses, medId);
+    var upcoming = slots(config, entries, now).filter(function (s) {
+      return s.medId === medId && (s.state === 'upcoming' || s.state === 'due' || s.state === 'overdue');
+    })[0] || null;
+    var timetable = null;
+    if (upcoming) {
+      var moved = upcoming.eff > upcoming.t ? ' (moved from ' + fmtTime(upcoming.t) + ')' : '';
+      if (upcoming.state === 'due' || upcoming.state === 'overdue') {
+        timetable = (upcoming.state === 'overdue' ? 'Overdue timetable slot: ' : 'Timetable slot: ') +
+          fmtWhen(upcoming.eff, now) + moved + '.';
+      } else {
+        var earlyOk = en.known && !en.never && (en.ready ? now : en.t) < upcoming.eff;
+        timetable = earlyOk
+          ? 'Earliest allowed: ' + (en.ready ? 'now' : fmtWhen(en.t, now)) + '. Timetable slot: ' +
+            fmtWhen(upcoming.eff, now) + moved + '. The set time is the timetable; your rules allow a dose before it.'
+          : 'Next timetable slot: ' + fmtWhen(upcoming.eff, now) + moved + '.';
+      }
+    }
+
+    if (!en.known) {
+      return {
+        status: 'unset', pill: 'No rules set', headline: 'No gap or limit is set',
+        why: 'Settings has no minimum gap and no 24-hour limit for ' + medLabel(med) +
+          '. The app will not guess one. A blank setting stays "not set".',
+        timetable: timetable, earliest: en
+      };
+    }
+    if (en.ready) {
+      var whyReady = last
+        ? 'Last ' + medLabel(med) + ' was at ' + fmtWhen(last.t, now) + ' (' + fmtDur(now - last.t) +
+          ' ago). The gaps and limits in Settings allow another dose now.'
+        : 'Nothing is logged yet for ' + medLabel(med) + ', and the gaps and limits in Settings allow a dose now.';
+      var others = otherParaDoses(config, doses, med, now);
+      if (others.length) {
+        var o = others[others.length - 1], om = findMed(config, o.medId);
+        whyReady += ' ' + medLabel(om) + ' was also taken at ' + fmtWhen(o.t, now) + '; that shared gap has passed.';
+      }
+      if (med.paraMg) {
+        whyReady += config.paraLimitMg === null
+          ? ' Shared paracetamol limit: not set.'
+          : ' Shared paracetamol: ' + fmtNum(paraTotal24(config, doses, now)) + ' mg of ' +
+            fmtNum(config.paraLimitMg) + ' mg in the last 24 h.';
+      }
+      return { status: 'ready', pill: 'Can take now', headline: 'You can take this now', why: whyReady, timetable: timetable, earliest: en };
+    }
+    if (en.never) {
+      return {
+        status: 'never', pill: 'Over limit', headline: 'This dose does not fit the 24-hour limit',
+        why: 'The smallest dose button is larger than the 24-hour limit in Settings, so no later time fits.',
+        timetable: timetable, earliest: en
+      };
+    }
+
+    var from = en.fromId ? findMed(config, en.fromId) : null;
+    var lastFrom = from ? lastDose(doses, from.id) : last;
+    var why, pill = 'Hold';
+    if (en.reason === 'own') {
+      why = 'Last ' + medLabel(med) + ' was at ' + fmtWhen(last.t, now) + '. The minimum gap is ' +
+        fmtNum(en.gapH) + ' h, so the next dose is ' + fmtWhen(en.t, now) + ' (in ' + fmtDur(en.t - now) + ').';
+    } else if (en.reason === 'para') {
+      why = medLabel(from) + ' also contains paracetamol and was taken at ' + fmtWhen(lastFrom.t, now) +
+        '. The gap after that product is ' + fmtNum(en.gapH) + ' h, so ' + med.name + ' waits until ' +
+        fmtWhen(en.t, now) + '.';
+      pill = 'Paracetamol gap';
+    } else if (en.reason === 'opioid') {
+      why = medLabel(from) + ' was taken at ' + fmtWhen(lastFrom.t, now) + '. This opioid waits ' +
+        fmtNum(en.gapH) + ' h after that dose, until ' + fmtWhen(en.t, now) + '.';
+      if (from && from.activeH !== null) {
+        why += ' ' + medLabel(from) + ' is still active until ' + fmtWhen(lastFrom.t + from.activeH * H, now) + '.';
+      }
+      pill = 'Opioid hold';
+    } else if (en.reason === 'max') {
+      why = 'The rolling 24-hour total for ' + medLabel(med) + ' is at the limit of ' + fmtNum(en.max) +
+        '. A dose drops out of that window at ' + fmtWhen(en.t, now) + '.';
+      pill = '24 h limit';
+    } else if (en.reason === 'para-limit') {
+      var mg = paraTotal24(config, doses, now);
+      why = 'Shared paracetamol is ' + fmtNum(mg) + ' mg in the last 24 h' +
+        (config.paraLimitMg === null ? '' : ' of ' + fmtNum(config.paraLimitMg) + ' mg') +
+        '. Another dose of ' + medLabel(med) + ' would go over that total. The next fit is ' +
+        fmtWhen(en.t, now) + '.';
+      pill = 'Paracetamol total';
+    } else {
+      why = 'The next allowed time is ' + fmtWhen(en.t, now) + '.';
+    }
+    return {
+      status: 'hold', pill: pill, headline: 'Held until ' + fmtWhen(en.t, now),
+      why: why, timetable: timetable, earliest: en
+    };
+  }
+
+  function nowSummary(config, entries, now) {
+    var meds = config.meds.filter(function (m) { return !m.archived; });
+    var canNow = [], waiting = [];
+    meds.forEach(function (m) {
+      var en = earliestNext(config, entries, m.id, now);
+      var qty = Math.min.apply(null, m.doses);
+      var warns = check(config, entries, m.id, qty, now).filter(function (w) { return w.code !== 'caution'; });
+      var why = whyThisGap(config, entries, m.id, now);
+      if ((!en.known || en.ready) && !warns.length) {
+        canNow.push({ med: m, why: why });
+        return;
+      }
+      waiting.push({
+        med: m, why: why, never: !!en.never,
+        t: en.never ? Infinity : (en.known && !en.ready ? en.t : now)
+      });
+    });
+    waiting.sort(function (a, b) { return a.t - b.t; });
+    return { canNow: canNow, next: waiting[0] || null, waiting: waiting, para: paraBudget(config, entries, now) };
+  }
+
+  function nextUp(config, entries, now) {
+    var upcoming = slots(config, entries, now).filter(function (s) { return s.state === 'upcoming'; })[0];
+    return upcoming || null;
+  }
+
   var TEST_LIST = normaliseConfig({
     paraLimitMg: 4000,
     opioidGapH: null,
@@ -863,6 +1007,7 @@
     flatDoses: flatDoses, dosesBefore: dosesBefore, lastDose: lastDose, total24: total24, paraTotal24: paraTotal24,
     gapRules: gapRules, check: check, checkTogether: checkTogether, entryWarnings: entryWarnings, saveWarnings: saveWarnings,
     whenFits: whenFits, earliestNext: earliestNext, activeNotes: activeNotes, slots: slots, dueNow: dueNow, reminders: reminders,
+    paraBudget: paraBudget, whyThisGap: whyThisGap, nowSummary: nowSummary, nextUp: nextUp,
     photoPrompt: photoPrompt, parsePhotoJson: parsePhotoJson, rowsFromRead: rowsFromRead, similarEntry: similarEntry,
     mergeEntries: mergeEntries, importRows: importRows, rejectFutureEntries: rejectFutureEntries,
     normaliseFixes: normaliseFixes, addFixes: addFixes, corrections: corrections, fixText: fixText,

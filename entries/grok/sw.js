@@ -1,5 +1,5 @@
 /* Grok Meds service worker. Cache name is unique so it never collides with the root app. */
-var CACHE = 'meds-grok-v1';
+var CACHE = 'meds-grok-v3';
 var FILES = ['./', './index.html', './app.css', './logic.js', './app.js', './reader.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png'];
 

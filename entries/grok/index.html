@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self' https://api.anthropic.com; base-uri 'none'; form-action 'none'">
-<meta name="theme-color" content="#1b7f3b">
+<meta name="theme-color" content="#0c6d78">
 <meta name="robots" content="noindex">
 <meta name="description" content="Private medication log, kept on this device.">
 <title>Grok Meds</title>
@@ -14,16 +14,18 @@
 <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-<header class="top">
-  <h1>Grok Meds</h1>
-  <div id="clock" class="clock"></div>
+<header class="mast">
+  <div class="mast-row">
+    <p class="brand">Grok Meds</p>
+    <div id="clock" class="clock"></div>
+  </div>
   <div id="alert" class="alert" role="alert" hidden></div>
 </header>
 <main id="main"></main>
-<nav class="tabs" aria-label="Screens">
-  <button type="button" data-view="now">Now</button>
-  <button type="button" data-view="log">Log</button>
-  <button type="button" data-view="settings">Settings</button>
+<nav class="dock" aria-label="Screens">
+  <button type="button" data-view="now"><span class="dock-mark" aria-hidden="true">●</span>Now</button>
+  <button type="button" data-view="log"><span class="dock-mark" aria-hidden="true">☰</span>Log</button>
+  <button type="button" data-view="settings"><span class="dock-mark" aria-hidden="true">⚙</span>Settings</button>
 </nav>
 <div id="sheet" class="sheet" hidden></div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
