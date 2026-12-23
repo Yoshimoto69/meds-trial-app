@@ -4,7 +4,7 @@
   'use strict';
   var L = window.MedsLogic;
   var KEY = 'meds.v1';
-  var VERSION = '1.7.1';
+  var VERSION = '1.7.2';
 
   // What a fresh install starts with. Real medicines come from Settings or a setup link.
   var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
@@ -602,6 +602,43 @@
       el('p', { class: 'muted small', text: 'Rolling total up to ' + L.fmtTime(now) + '.' }), el('ul', { class: 'totals' }, items));
   }
 
+  // The column headings of the log stay on screen while the page scrolls, like frozen panes in a spreadsheet.
+  // The table scrolls sideways inside its own box, so a heading row inside that box cannot stay put when the page
+  // scrolls. A copy of the row sits on top of the real one, stays under the app's header, and follows the table sideways.
+  var logX = 0, logWatch = null;
+  function freezeHead(head, wrap) {
+    var inner = head.firstChild, copy = inner.firstChild, table = wrap.firstChild;
+    function fit() {
+      if (!head.isConnected) return;
+      var from = table.tHead.rows[0], to = copy.tHead.rows[0], i, w;
+      document.documentElement.style.setProperty('--toph', Math.floor(document.querySelector('.top').getBoundingClientRect().height) + 'px');
+      copy.style.width = table.getBoundingClientRect().width + 'px';
+      for (i = 0; i < from.cells.length; i++) {
+        w = from.cells[i].getBoundingClientRect().width + 'px';
+        to.cells[i].style.width = w; to.cells[i].style.minWidth = w; to.cells[i].style.maxWidth = w;
+      }
+      to.style.height = from.getBoundingClientRect().height + 'px';
+      head.style.marginBottom = -head.getBoundingClientRect().height + 'px';
+      inner.scrollLeft = wrap.scrollLeft;
+    }
+    wrap.addEventListener('scroll', function () {
+      logX = wrap.scrollLeft;
+      if (inner.scrollLeft !== wrap.scrollLeft) inner.scrollLeft = wrap.scrollLeft;
+    }, { passive: true });
+    inner.addEventListener('scroll', function () {
+      if (wrap.scrollLeft !== inner.scrollLeft) wrap.scrollLeft = inner.scrollLeft;
+    }, { passive: true });
+    if (logWatch) logWatch.disconnect();
+    logWatch = null;
+    if (window.ResizeObserver) {
+      logWatch = new ResizeObserver(fit);
+      logWatch.observe(table);
+      logWatch.observe(document.querySelector('.top'));
+    }
+    wrap.scrollLeft = logX;                 // the screen is redrawn as time passes: keep the sideways position
+    fit();
+  }
+
   function renderLog(main) {
     var now = Date.now();
     main.appendChild(totalsCard(now));
@@ -632,7 +669,7 @@
       var day = L.dayStart(e.t);
       if (day !== lastDay) {
         lastDay = day;
-        tbody.appendChild(el('tr', { class: 'day' }, el('th', { colspan: String(ncols), scope: 'colgroup', text: L.fmtDay(e.t, true) + (day === L.dayStart(now) ? ' (today)' : '') })));
+        tbody.appendChild(el('tr', { class: 'day' }, el('th', { colspan: String(ncols), scope: 'colgroup' }, el('span', { text: L.fmtDay(e.t, true) + (day === L.dayStart(now) ? ' (today)' : '') }))));
       }
       var warns = L.entryWarnings(S.config, S.entries, e);
       var open = function () { editEntry(e); };
@@ -645,7 +682,11 @@
         el('td', { text: e.pain === null ? '' : String(e.pain) }),
         el('td', { class: 'notes', text: e.note || '' })));
     });
-    main.appendChild(el('div', { class: 'logwrap' }, el('table', { class: 'log' }, thead, tbody)));
+    var wrap = el('div', { class: 'logwrap' }, el('table', { class: 'log' }, thead, tbody));
+    var head = el('div', { class: 'loghead', 'aria-hidden': 'true' },
+      el('div', { class: 'logheadin' }, el('table', { class: 'log' }, thead.cloneNode(true))));
+    main.appendChild(el('div', { class: 'logbox' }, head, wrap));
+    freezeHead(head, wrap);
     main.appendChild(el('p', { class: 'muted small', text: 'Tap a row to edit or delete it. Swipe sideways to see every column.' }));
     if (rows.length > logLimit) main.appendChild(btn('Show older entries', 'plain wide', function () { logLimit += 200; render(); }));
   }

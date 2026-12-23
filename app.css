@@ -141,6 +141,13 @@ html[data-theme="dark"] .tabs button[aria-current="page"] { color: #7ddc9c; bord
 .totals li { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-bottom: 1px solid var(--line); }
 .totals li:last-child { border-bottom: 0; }
 .totals b { text-align: right; white-space: nowrap; }
+.logbox { position: relative; }
+.loghead { position: sticky; top: var(--toph, 0px); z-index: 3; background: var(--bg); }
+.logheadin { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; background: var(--card); border: 1px solid var(--line); border-bottom: 0; border-radius: 14px 14px 0 0; }
+.logheadin::-webkit-scrollbar { display: none; }
+.logheadin table.log { table-layout: fixed; }
+.logheadin thead th { border-bottom: 0; }
+.logheadin::after { content: ""; position: sticky; left: 0; z-index: 2; display: block; height: 1px; margin-top: -1px; background: var(--line); }
 .logwrap { overflow-x: auto; background: var(--card); border-radius: 14px; box-shadow: var(--shadow); border: 1px solid var(--line); }
 table.log { border-collapse: collapse; width: 100%; font-size: .95rem; }
 .log th, .log td { padding: 9px 6px; border-bottom: 1px solid var(--line); text-align: center; vertical-align: top; }
@@ -148,7 +155,8 @@ table.log { border-collapse: collapse; width: 100%; font-size: .95rem; }
 .log thead .strength { font-weight: 500; }
 .log .when { position: sticky; left: 0; background: var(--card); text-align: left; white-space: nowrap; min-width: 80px; padding-left: 10px; z-index: 1; }
 .log .notes { text-align: left; min-width: 150px; max-width: 260px; white-space: normal; overflow-wrap: anywhere; }
-.log tr.day th { text-align: left; background: var(--bg); color: var(--text); font-size: .9rem; position: sticky; left: 0; }
+.log tr.day th { text-align: left; background: var(--bg); color: var(--text); font-size: .9rem; }
+.log tr.day th span { position: sticky; left: 10px; display: inline-block; }
 .log tbody tr.row { cursor: pointer; }
 .log tbody tr.row:active td { background: var(--bg); }
 .log td.q { font-weight: 700; font-size: 1.05rem; }
