@@ -4,7 +4,7 @@
   var L = window.GrokMedsLogic;
   var KEY = 'meds.grok.v1';
   var AI_KEY = KEY + '.aikey';
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   var STARTER = { paraLimitMg: null, opioidGapH: null, meds: [] };
 
   var BOWELS = [
@@ -269,46 +269,96 @@
     openSheet('Took all of these?', [rows, next], [btn('Cancel', 'plain', closeSheet)]);
   }
 
-  function nextText(med, now) {
-    var r = L.earliestNext(S.config, S.entries, med.id, now);
-    if (!r.known) return [notSet(), el('small', { text: 'No minimum gap or 24-hour limit set.' })];
-    if (r.ready) return ['now'];
-    if (r.never) return [el('span', { class: 'warnmark', text: 'never within the limit' })];
-    return [L.fmtWhen(r.t, now), el('small', { text: 'in ' + L.fmtDur(r.t - now) })];
-  }
-
   function slotMs(now, hm) {
     var d = new Date(now), p = hm.split(':');
     return new Date(d.getFullYear(), d.getMonth(), d.getDate(), +p[0], +p[1]).getTime();
+  }
+
+  function pillClass(why, slot) {
+    if (slot && (slot.state === 'due' || slot.state === 'overdue')) return 'pill due';
+    if (!why) return 'pill';
+    if (why.status === 'ready') return 'pill ready';
+    if (why.status === 'hold' || why.status === 'never') return 'pill hold';
+    return 'pill';
+  }
+
+  function whyBlock(why) {
+    if (!why) return null;
+    return el('div', { class: 'why', 'data-why': why.status },
+      el('strong', { text: why.headline }),
+      why.why,
+      why.timetable ? el('span', { class: 'timebit', text: why.timetable }) : null);
+  }
+
+  function nextUpHero(now) {
+    var sum = L.nowSummary(S.config, S.entries, now);
+    var names = sum.canNow.map(function (x) { return x.med.name; });
+    var title, body, nextLine = null;
+    if (!S.config.meds.filter(function (m) { return !m.archived; }).length) {
+      title = 'Add a medicine to begin';
+      body = 'Load the stand-in test list in Settings, or add medicines one by one. Nothing is guessed.';
+    } else if (names.length) {
+      title = names.length === 1 ? names[0] + ' can be taken now' : 'You can take these now';
+      body = names.length === 1
+        ? (sum.canNow[0].why && sum.canNow[0].why.why) || 'The gaps and limits in Settings allow a dose now.'
+        : names.join(', ') + '. Scroll to a card and tap Took it.';
+      if (sum.next && !sum.next.never) {
+        nextLine = 'Next hold lifts: ' + L.medLabel(sum.next.med) + ' at ' + L.fmtWhen(sum.next.t, now) +
+          ' (in ' + L.fmtDur(sum.next.t - now) + ').';
+      }
+    } else if (sum.next && !sum.next.never) {
+      title = 'Nothing is allowed yet';
+      body = (sum.next.why && sum.next.why.why) || ('Next unlock is ' + L.fmtWhen(sum.next.t, now) + '.');
+      nextLine = 'Next unlock: ' + L.medLabel(sum.next.med) + ' at ' + L.fmtWhen(sum.next.t, now) +
+        ' (in ' + L.fmtDur(sum.next.t - now) + ').';
+    } else {
+      title = 'Check each card';
+      body = 'Open a card below for the gap, the 24-hour total, and whether a dose is held.';
+    }
+    var hero = el('section', { class: 'hero', 'data-card': 'next-up' },
+      el('p', { class: 'kicker', text: 'Next up' }),
+      el('h2', { text: title }),
+      el('p', { text: body }),
+      nextLine ? el('p', { class: 'nextline', text: nextLine }) : null);
+    if (names.length > 1) {
+      hero.appendChild(el('div', { class: 'hero-pills' }, names.map(function (n) { return el('span', { text: n }); })));
+    }
+    return hero;
   }
 
   function medCard(med, now, slot, allSlots) {
     var doses = L.dosesBefore(S.entries, now);
     var last = L.lastDose(doses, med.id);
     var tot = L.total24(doses, med.id, now);
+    var why = L.whyThisGap(S.config, S.entries, med.id, now);
     var chipText = med.times.length ? med.times.map(function (hm) { return L.fmtTime(slotMs(now, hm)); }).join(', ') : 'as needed';
     var card = el('section', { class: 'card' + (slot ? ' due' : ''), 'data-med': med.id },
-      el('div', { class: 'cardhead' }, el('h3', { text: L.medLabel(med) }), el('span', { class: 'chip', text: chipText })));
+      el('div', { class: 'cardhead' },
+        el('h3', { text: L.medLabel(med) }),
+        el('span', { class: pillClass(why, slot), text: slot ? (slot.state === 'overdue' ? 'Overdue' : 'Due now') : (why ? why.pill : chipText) })));
 
     if (slot) {
       var late = now - slot.eff, moved = slot.eff > slot.t ? ' (moved from ' + L.fmtTime(slot.t) + ')' : '';
       card.appendChild(el('p', { class: 'dueline' + (slot.state === 'overdue' ? ' over' : ''),
         text: (slot.state === 'overdue' ? 'Overdue: ' : 'Due ') + L.fmtWhen(slot.eff, now) + moved }));
-    } else if (med.times.length) {
-      var up = allSlots.filter(function (s) { return s.medId === med.id && s.state === 'upcoming'; })[0];
-      var en = L.earliestNext(S.config, S.entries, med.id, now);
-      var early = !!up && en.known && !en.never && (en.ready ? now : en.t) < up.eff;
-      if (early) card.appendChild(el('p', { class: 'dueline early', text: 'Earliest by your rules: ' + (en.ready ? 'now' : L.fmtWhen(en.t, now)) }));
-      if (up) card.appendChild(el('p', { class: 'muted', text: (early ? 'Timetable: ' : 'Next due ') + L.fmtWhen(up.eff, now) + (up.eff > up.t ? ' (moved from ' + L.fmtTime(up.t) + ')' : '') }));
     }
+    card.appendChild(whyBlock(why));
     L.activeNotes(S.config, S.entries, med.id, now).forEach(function (a) {
       card.appendChild(el('p', { class: 'flag info', text: L.medLabel(a.med) + ' still active until ' + L.fmtWhen(a.until, now) }));
     });
-    card.appendChild(el('dl', { class: 'facts' },
-      el('dt', { text: 'Earliest next' }), el('dd', { class: 'next' }, nextText(med, now)),
-      el('dt', { text: 'Last dose' }), el('dd', { text: last ? L.fmtWhen(last.t, now) + ' · ' + L.fmtQty(last.qty, med.unit) : 'none logged' }),
-      el('dt', { text: 'Last 24 h' }), el('dd', null, L.fmtQty(tot, med.unit), el('small', null, 'Limit: ', med.maxPer24 === null ? notSet() : L.fmtNum(med.maxPer24))),
-      el('dt', { text: 'Min gap' }), el('dd', null, med.minGapH === null ? notSet() : L.fmtNum(med.minGapH) + ' h')));
+    var others = doses.filter(function (d) {
+      var m = L.findMed(S.config, d.medId);
+      return med.paraMg && m && m.paraMg && m.id !== med.id && d.t > now - L.DAY;
+    });
+    if (others.length) {
+      var o = others[others.length - 1], om = L.findMed(S.config, o.medId);
+      card.appendChild(el('p', { class: 'flag info', text: 'Also counted: ' + L.medLabel(om) + ' at ' + L.fmtWhen(o.t, now) + '.' }));
+    }
+    card.appendChild(el('div', { class: 'meta' },
+      el('div', null, el('span', { text: 'Last dose' }), el('b', { text: last ? L.fmtWhen(last.t, now) + ' · ' + L.fmtQty(last.qty, med.unit) : 'none logged' })),
+      el('div', null, el('span', { text: 'Last 24 h' }), el('b', null, L.fmtQty(tot, med.unit), ' · limit ', med.maxPer24 === null ? notSet() : L.fmtNum(med.maxPer24))),
+      el('div', null, el('span', { text: 'Min gap' }), el('b', null, med.minGapH === null ? notSet() : L.fmtNum(med.minGapH) + ' h')),
+      el('div', null, el('span', { text: 'Timetable' }), el('b', { text: chipText }))));
     var row = el('div', { class: 'btnrow' });
     med.doses.forEach(function (q) {
       var warn = L.check(S.config, S.entries, med.id, q, nowMinute()).some(function (w) { return w.code !== 'caution'; });
@@ -321,9 +371,20 @@
   function paraCard(now) {
     var meds = S.config.meds.filter(function (m) { return m.paraMg && !m.archived; });
     if (!meds.length) return null;
-    var mg = L.paraTotal24(S.config, L.dosesBefore(S.entries, now), now), lim = S.config.paraLimitMg;
+    var bud = L.paraBudget(S.config, S.entries, now);
     var card = el('section', { class: 'card', 'data-card': 'para' }, el('h3', { text: 'Paracetamol, all brands' }));
-    card.appendChild(el('p', { class: 'big', text: L.fmtNum(mg) + (lim === null ? ' mg · limit not set' : ' of ' + L.fmtNum(lim) + ' mg') }));
+    if (bud.limit === null) {
+      card.appendChild(el('p', { class: 'big', text: L.fmtNum(bud.mg) + ' mg' }));
+      card.appendChild(el('p', { class: 'muted' }, 'Shared 24 h limit: ', notSet(), '. Nothing is guessed.'));
+    } else {
+      card.appendChild(el('p', { class: 'big', text: L.fmtNum(bud.mg) + ' of ' + L.fmtNum(bud.limit) + ' mg' }));
+      var meter = el('div', { class: 'meter-wrap' + (bud.over ? ' over' : '') },
+        el('progress', { max: String(bud.limit), value: String(Math.min(bud.mg, bud.limit)), 'aria-label': 'Shared paracetamol in the last 24 hours' }));
+      card.appendChild(meter);
+      card.appendChild(el('p', { class: 'muted small', text: bud.over
+        ? 'Over by ' + L.fmtNum(bud.mg - bud.limit) + ' mg. Counts ' + meds.map(function (m) { return m.name; }).join(' + ') + '.'
+        : L.fmtNum(bud.left) + ' mg left in this rolling 24 h. Counts ' + meds.map(function (m) { return m.name; }).join(' + ') + '.' }));
+    }
     return card;
   }
 
@@ -346,16 +407,19 @@
     if (rec) main.appendChild(rec);
     photoCards().forEach(function (c) { main.appendChild(c); });
     var meds = S.config.meds.filter(function (m) { return !m.archived; });
+    main.appendChild(nextUpHero(now));
     if (!meds.length) {
       main.appendChild(el('section', { class: 'card quiet' },
         el('p', null, el('strong', { text: 'No medicines yet. ' }), 'Add them in Settings, load a setup link, or load the stand-in test list.')));
     }
+    var para = paraCard(now);
+    if (para) main.appendChild(para);
     var allSlots = L.slots(S.config, S.entries, now);
     var due = allSlots.filter(function (s) { return s.state === 'due' || s.state === 'overdue'; });
     var dueByMed = {};
     due.forEach(function (s) { dueByMed[s.medId] = s; });
     if (meds.some(function (m) { return m.times.length; })) {
-      main.appendChild(el('h2', { text: 'Due now' }));
+      main.appendChild(el('h2', { text: 'Due on the timetable' }));
       var dueMeds = meds.filter(function (m) { return dueByMed[m.id]; });
       if (dueMeds.length > 1) {
         main.appendChild(el('section', { class: 'card together' },
@@ -363,16 +427,11 @@
           btn('Took all of these', 'wide', function () { takeTogether(dueMeds); })));
       }
       dueMeds.forEach(function (m) { main.appendChild(medCard(m, now, dueByMed[m.id], allSlots)); });
-      if (!dueMeds.length) main.appendChild(el('section', { class: 'card quiet' }, el('p', { text: 'Nothing due right now.' })));
+      if (!dueMeds.length) main.appendChild(el('section', { class: 'card quiet' }, el('p', { text: 'Nothing due on the timetable right now.' })));
     }
     var rest = meds.filter(function (m) { return !dueByMed[m.id]; });
-    if (rest.length) main.appendChild(el('h2', { text: 'Medicines' }));
-    var para = paraCard(now), placed = false;
-    rest.forEach(function (m) {
-      if (m.paraMg && para && !placed) { main.appendChild(para); placed = true; }
-      main.appendChild(medCard(m, now, null, allSlots));
-    });
-    if (para && !placed) main.appendChild(para);
+    if (rest.length) main.appendChild(el('h2', { text: 'All medicines' }));
+    rest.forEach(function (m) { main.appendChild(medCard(m, now, null, allSlots)); });
     main.appendChild(btn('Add bowels, pain, reactions or a note', 'plain wide', function () { editEntry(null); }));
     main.appendChild(btn('Read a photo of my sheet', 'plain wide', photoStart));
     main.appendChild(el('section', { class: 'card quiet essentials', 'data-card': 'essentials' },
@@ -463,8 +522,9 @@
         el('b', null, L.fmtNum(L.total24(doses, m.id, now)) + ' of ', m.maxPer24 === null ? notSet() : L.fmtNum(m.maxPer24))));
     });
     if (S.config.meds.some(function (m) { return m.paraMg; })) {
+      var bud = L.paraBudget(S.config, S.entries, now);
       items.push(el('li', null, el('span', { text: 'Paracetamol, all brands' }),
-        el('b', null, L.fmtNum(L.paraTotal24(S.config, doses, now)) + ' of ', S.config.paraLimitMg === null ? notSet() : L.fmtNum(S.config.paraLimitMg) + ' mg')));
+        el('b', null, L.fmtNum(bud.mg) + ' of ', bud.limit === null ? notSet() : L.fmtNum(bud.limit) + ' mg')));
     }
     main.appendChild(el('section', { class: 'card' }, el('h3', { text: 'Last 24 hours' }),
       el('p', { class: 'muted small', text: 'Rolling total up to ' + L.fmtTime(now) + '.' }), el('ul', { class: 'totals' }, items)));
@@ -481,19 +541,26 @@
     }
     rows.forEach(function (e) {
       var warns = L.entryWarnings(S.config, S.entries, e);
-      var grid = el('div', { class: 'loggrid' });
+      var chips = el('div', { class: 'logchips' });
       S.config.meds.forEach(function (m) {
-        if (!e.doses[m.id] && m.archived) return;
-        grid.appendChild(el('div', null, el('span', { class: 'muted small', text: m.name }), el('b', { text: e.doses[m.id] ? L.fmtNum(e.doses[m.id]) : '—' })));
+        if (!e.doses[m.id]) return;
+        chips.appendChild(el('div', { class: 'logchip' }, el('span', { text: m.name }), el('b', { text: L.fmtQty(e.doses[m.id], m.unit) })));
       });
-      grid.appendChild(el('div', null, el('span', { class: 'muted small', text: 'Pain' }), el('b', { text: e.pain === null ? '—' : String(e.pain) })));
-      grid.appendChild(el('div', null, el('span', { class: 'muted small', text: 'Bowels' }), el('b', { text: e.bowels === null ? '—' : String(e.bowels) })));
-      var card = el('section', { class: 'card logcard', 'data-entry': e.id, onclick: function () { editEntry(e); } },
+      if (e.pain !== null) chips.appendChild(el('div', { class: 'logchip' }, el('span', { text: 'Pain' }), el('b', { text: String(e.pain) + '/10' })));
+      if (e.bowels !== null) chips.appendChild(el('div', { class: 'logchip' }, el('span', { text: 'Bowels' }), el('b', { text: e.bowels === 'none' ? 'none' : 'type ' + e.bowels })));
+      var card = el('section', { class: 'card logcard', 'data-entry': e.id },
         el('div', { class: 'when', text: L.fmtDay(e.t) + ' · ' + L.fmtTime(e.t) }),
         warns.length ? el('p', { class: 'warnmark small', text: 'Breaks a gap or limit' }) : null,
-        grid,
+        chips.childNodes.length ? chips : el('p', { class: 'muted small', text: 'No medicine on this row.' }),
         e.reactions ? el('p', { class: 'small', text: 'Reactions: ' + e.reactions }) : null,
-        e.note ? el('p', { class: 'muted small', text: e.note }) : null);
+        e.note ? el('p', { class: 'muted small', text: e.note }) : null,
+        el('div', { class: 'logactions' },
+          btn('Edit', 'plain small', function () { editEntry(e); }),
+          btn('Delete', 'danger small', function () {
+            S.entries = S.entries.filter(function (x) { return x.id !== e.id; });
+            pushUndo({ op: 'delete', before: e, label: 'delete' });
+            save(); render(); toast('Entry deleted.', 'Undo', undo);
+          })));
       main.appendChild(card);
     });
   }
@@ -902,6 +969,8 @@
   function applyTheme() {
     var dark = S.theme === 'dark' || (S.theme === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', dark ? '#0a1018' : '#0c6d78');
   }
   function renderClock() {
     var now = Date.now();
@@ -915,13 +984,13 @@
     else renderNow(main);
     renderClock();
     checkReminders();
-    Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function (b) {
+    Array.prototype.forEach.call(document.querySelectorAll('.dock button'), function (b) {
       if (b.getAttribute('data-view') === view) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     });
   }
   function setView(v) { view = v; hideToast(); render(); window.scrollTo(0, 0); }
-  Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function (b) {
+  Array.prototype.forEach.call(document.querySelectorAll('.dock button'), function (b) {
     b.addEventListener('click', function () { setView(b.getAttribute('data-view')); });
   });
   document.addEventListener('click', unlockAudio, { once: true });
