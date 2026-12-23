@@ -260,3 +260,16 @@ html[data-theme="dark"] .sheetbox.stop .warnlist li { background: #4a1512; color
 .sheetbox.stop .field { margin-top: 8px; }
 .sheetbox.stop label.check { margin: 10px 0 6px; }
 .codeline { margin: 6px 0; }
+
+/* several medicines logged together */
+.card.together { border: 2px solid var(--green); }
+.doselines p { margin: 0 0 4px; }
+.doselines { margin-bottom: 12px; }
+.pickrow { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.pickname { font-weight: 700; margin-bottom: 8px; }
+.picks { display: flex; gap: 8px; }
+.pick {
+  flex: 1 1 0; min-height: 52px; border-radius: 12px; border: 2px solid var(--line); background: transparent; color: var(--text);
+  font-size: 1.15rem; font-weight: 700;
+}
+.pick[aria-pressed="true"] { background: var(--green); border-color: var(--green); color: #fff; }

@@ -4,7 +4,7 @@
   'use strict';
   var L = window.MedsLogic;
   var KEY = 'meds.v1';
-  var VERSION = '1.4.0';
+  var VERSION = '1.5.0';
 
   // What a fresh install starts with. Real medicines come from Settings or a setup link.
   var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
@@ -184,27 +184,41 @@
   }
 
   // Logs a dose at time t, after showing any warning that applies at that time.
-  function logDose(med, qty, t) {
-    var warnings = L.check(S.config, S.entries, med.id, qty, t);
+  function logDoses(items, t) {
+    var many = items.length > 1, warnings = [];
+    L.checkTogether(S.config, S.entries, items.map(function (it) { return { medId: it.med.id, qty: it.qty }; }), t)
+      .forEach(function (r, i) {
+        r.warnings.forEach(function (w) {
+          warnings.push(many ? Object.assign({}, w, { text: L.medLabel(items[i].med) + ': ' + w.text }) : w);
+        });
+      });
     function go(note) {
       var doses = {};
-      doses[med.id] = qty;
-      addEntry(L.normaliseEntry({ t: t, doses: doses, note: note || '' }), doseLabel(med, qty));
+      items.forEach(function (it) { doses[it.med.id] = it.qty; });
+      addEntry(L.normaliseEntry({ t: t, doses: doses, note: note || '' }), many ? items.length + ' medicines' : doseLabel(items[0].med, items[0].qty));
     }
     if (!warnings.length) { closeSheet(); go(); return; }
     var breach = warnings.some(function (w) { return w.code !== 'caution'; });
-    if (breach && S.prefs.alarm) { stopSheet(med, qty, t, warnings, go); return; }
+    if (breach && S.prefs.alarm) { stopSheet(items, t, warnings, go); return; }
     openSheet('Check before logging',
-      [el('p', { class: 'big', text: doseLabel(med, qty) + ' at ' + L.fmtWhen(t, Date.now()) }), warnList(warnings),
-        el('p', { class: 'muted small', text: 'You can still log it. The log will mark this dose.' })],
+      [doseLines(items, ' at ' + L.fmtWhen(t, Date.now())), warnList(warnings),
+        el('p', { class: 'muted small', text: 'You can still log ' + (many ? 'them' : 'it') + '. The log will mark ' + (many ? 'these doses' : 'this dose') + '.' })],
       [btn("Don't log", 'plain', closeSheet), btn('Log anyway', 'warn', function () { closeSheet(); go(); })]);
+  }
+  function logDose(med, qty, t) { logDoses([{ med: med, qty: qty }], t); }
+
+  // The dose, or the list of doses, as the heading of a sheet.
+  function doseLines(items, tail) {
+    if (items.length === 1) return el('p', { class: 'big', text: doseLabel(items[0].med, items[0].qty) + (tail || '') });
+    return el('div', { class: 'doselines' }, items.map(function (it) { return el('p', { class: 'big', text: doseLabel(it.med, it.qty) }); }),
+      tail ? el('p', { class: 'big', text: tail.trim() }) : null);
   }
 
   var OVERRIDE_REASONS = ['I was advised to take it', 'I have already taken it', 'I am correcting the log'];
 
   /* A dose that is too soon or over a limit gets a red, flashing stop screen with an alarm.
      It can still be logged, but only after typing a code: the one shown, or your own from Settings. */
-  function stopSheet(med, qty, t, warnings, go) {
+  function stopSheet(items, t, warnings, go) {
     var own = S.prefs.code, code = own || String(1000 + Math.floor(Math.random() * 9000));
     var input = el('input', { type: 'text', inputmode: 'numeric', autocomplete: 'off', maxlength: '8', 'aria-label': 'Code' });
     var reason = el('select', { 'aria-label': 'Reason' }, el('option', { value: '', text: 'Choose a reason' }),
@@ -230,14 +244,14 @@
     agree.addEventListener('change', refresh);
     openSheet('Stop. Not yet.',
       [el('div', { class: 'stopbar', text: 'STOP' }),
-        el('p', { class: 'big', text: doseLabel(med, qty) + ' at ' + L.fmtWhen(t, Date.now()) }), warnList(warnings),
-        el('h3', { class: 'sub', text: 'To log it anyway' }),
+        doseLines(items, ' at ' + L.fmtWhen(t, Date.now())), warnList(warnings),
+        el('h3', { class: 'sub', text: items.length > 1 ? 'To log them anyway' : 'To log it anyway' }),
         field('1. Why?', null, reason),
         el('label', { class: 'check' }, agree, '2. I understand this breaks the rule shown above'),
         el('p', { class: 'small codeline' }, own ? '3. Enter your code.'
           : ['3. Type this code: ', el('strong', { class: 'code', 'data-code': code, text: code })]),
         input, wrong,
-        el('p', { class: 'muted small', text: 'The reason is written in this dose\'s note in the log.' })],
+        el('p', { class: 'muted small', text: 'The reason is written in the note for this row of the log.' })],
       [btn("Don't log", '', closeSheet), logBtn]);
     $('sheet').firstChild.classList.add('stop');
     if (S.prefs.alarmSound) siren();
@@ -245,12 +259,15 @@
   }
 
   // Every "Took" button asks when: now, or an earlier time.
-  function takeDose(med, qty) {
-    var now = nowMinute();
-    var warnNow = L.check(S.config, S.entries, med.id, qty, now).length > 0;
+  function takeDose(med, qty) { askWhen([{ med: med, qty: qty }]); }
+
+  function askWhen(items) {
+    var now = nowMinute(), many = items.length > 1, it = many ? 'them' : 'it';
+    var plain = items.map(function (x) { return { medId: x.med.id, qty: x.qty }; });
+    var warnNow = L.checkTogether(S.config, S.entries, plain, now).some(function (r) { return r.warnings.length; });
     var when = el('input', { type: 'datetime-local', value: toLocalInput(now), max: toLocalInput(now) });
     function ago(mins) {
-      return btn(L.fmtDur(mins * L.MIN), 'plain small', function () { logDose(med, qty, nowMinute() - mins * L.MIN); }, L.fmtTime(now - mins * L.MIN));
+      return btn(L.fmtDur(mins * L.MIN), 'plain small', function () { logDoses(items, nowMinute() - mins * L.MIN); }, L.fmtTime(now - mins * L.MIN));
     }
     var problem = el('p', { class: 'flag', role: 'alert' });
     problem.hidden = true;
@@ -259,17 +276,56 @@
       var t = new Date(when.value).getTime();
       if (!isFinite(t)) { refuse('Set the date and time first.'); return; }
       if (t > Date.now()) { refuse('That time has not happened yet. Pick now or earlier.'); return; }
-      logDose(med, qty, Math.floor(t / L.MIN) * L.MIN);
+      logDoses(items, Math.floor(t / L.MIN) * L.MIN);
     }
-    openSheet('When did you take it?',
-      [el('p', { class: 'big', text: doseLabel(med, qty) }),
-        btn('Took it now', (warnNow ? 'warn ' : '') + 'wide', function () { logDose(med, qty, nowMinute()); }, L.fmtTime(now) + (warnNow ? ' · check first' : '')),
-        el('h3', { class: 'sub', text: 'Took it earlier: how long ago?' }),
+    openSheet('When did you take ' + it + '?',
+      [doseLines(items),
+        btn('Took ' + it + ' now', (warnNow ? 'warn ' : '') + 'wide', function () { logDoses(items, nowMinute()); }, L.fmtTime(now) + (warnNow ? ' · check first' : '')),
+        el('h3', { class: 'sub', text: 'Took ' + it + ' earlier: how long ago?' }),
         el('div', { class: 'btnrow chips' }, ago(15), ago(30), ago(60), ago(120)),
         field('Or pick the time', null, when),
         problem,
         btn('Log at this time', 'plain wide', atPicked)],
       [btn('Cancel', 'plain', closeSheet)]);
+  }
+
+  /* Several medicines due at once: choose the dose of each (or skip it), then log them as one row.
+     A dose is preselected only when the medicine has a single dose button or a usual dose set. */
+  function takeTogether(meds) {
+    var picks = {}, rows = [];
+    var next = btn('Next: when?', 'wide', function () {
+      var items = meds.filter(function (m) { return picks[m.id]; }).map(function (m) { return { med: m, qty: picks[m.id] }; });
+      if (items.length) askWhen(items);
+    });
+    var hint = el('p', { class: 'muted small' });
+    function refresh() {
+      var open = meds.filter(function (m) { return picks[m.id] === undefined; });
+      var chosen = meds.filter(function (m) { return picks[m.id]; });
+      next.disabled = open.length > 0 || !chosen.length;
+      hint.textContent = open.length ? 'Choose a dose or Skip for: ' + open.map(function (m) { return m.name; }).join(', ') + '.'
+        : chosen.length ? '' : 'Everything is skipped.';
+    }
+    meds.forEach(function (m) {
+      if (m.doses.length === 1) picks[m.id] = m.doses[0];
+      else if (m.usual !== null) picks[m.id] = m.usual;
+      var chips = [];
+      function chip(label, value) {
+        var b = el('button', { type: 'button', class: 'pick', onclick: function () {
+          picks[m.id] = value;
+          chips.forEach(function (c) { c.b.setAttribute('aria-pressed', String(c.value === value)); });
+          refresh();
+        } }, label);
+        b.setAttribute('aria-pressed', String(picks[m.id] === value));
+        chips.push({ b: b, value: value });
+        return b;
+      }
+      rows.push(el('div', { class: 'pickrow', 'data-pick': m.id },
+        el('div', { class: 'pickname', text: L.medLabel(m) }),
+        el('div', { class: 'picks', role: 'group', 'aria-label': m.name + ' dose' },
+          m.doses.map(function (q) { return chip(L.fmtNum(q), q); }), chip('Skip', 0))));
+    });
+    openSheet('Took all of these?', [rows, hint, next], [btn('Cancel', 'plain', closeSheet)]);
+    refresh();
   }
 
   function warnList(warnings) {
@@ -378,7 +434,14 @@
     if (meds.some(function (m) { return m.times.length; })) {
       main.appendChild(el('h2', { text: 'Due now' }));
       if (Object.keys(dueByMed).length) {
-        meds.forEach(function (m) { if (dueByMed[m.id]) main.appendChild(medCard(m, now, dueByMed[m.id], allSlots)); });
+        var dueMeds = meds.filter(function (m) { return dueByMed[m.id]; });
+        if (dueMeds.length > 1) {
+          main.appendChild(el('section', { class: 'card together', 'data-card': 'together' },
+            el('p', null, el('strong', { text: dueMeds.length + ' due together' })),
+            el('p', { class: 'muted', text: dueMeds.map(function (m) { return L.medLabel(m); }).join(' · ') }),
+            btn('Took all of these', 'wide', function () { takeTogether(dueMeds); })));
+        }
+        dueMeds.forEach(function (m) { main.appendChild(medCard(m, now, dueByMed[m.id], allSlots)); });
       } else {
         var up = allSlots.filter(function (s) { return s.state === 'upcoming'; })[0];
         var upMed = up ? L.findMed(S.config, up.medId) : null;
@@ -725,6 +788,8 @@
     var strength = el('input', { type: 'text', value: m.strength, placeholder: 'e.g. 500 mg', autocomplete: 'off' });
     var unit = el('input', { type: 'text', value: m.unit, autocomplete: 'off' });
     var doses = el('input', { type: 'text', inputmode: 'decimal', value: m.doses.join(', '), autocomplete: 'off' });
+    var usual = numInput(m.usual);
+    usual.placeholder = 'choose each time';
     var gap = numInput(m.minGapH), max = numInput(m.maxPer24), para = numInput(m.paraMg), active = numInput(m.activeH);
     var opioid = el('input', { type: 'checkbox', checked: m.opioid });
     var caution = el('input', { type: 'text', value: m.caution, autocomplete: 'off' });
@@ -742,7 +807,7 @@
       if (!name.value.trim()) { toast('Give the medicine a name.'); name.focus(); return; }
       var times = Array.prototype.map.call(timesBox.querySelectorAll('input'), function (i) { return i.value; }).filter(Boolean);
       var next = L.normaliseMed({
-        id: m.id, name: name.value, strength: strength.value, unit: unit.value, doses: doses.value, times: times,
+        id: m.id, name: name.value, strength: strength.value, unit: unit.value, doses: doses.value, usual: usual.value, times: times,
         minGapH: gap.value, maxPer24: max.value, paraMg: para.value, opioid: opioid.checked, activeH: active.value, caution: caution.value, remind: remind.checked
       }, 0);
       if (existing) S.config.meds = S.config.meds.map(function (x) { return x.id === m.id ? next : x; });
@@ -768,6 +833,7 @@
       [field('Name', null, name), field('Strength', 'Shown beside the name.', strength),
         field('Counted in', 'tablet, capsule, mL…', unit),
         field('Dose buttons', 'How many each "Took" button logs, e.g. 1, 2', doses),
+        field('Usual dose', 'Already selected in "Took all of these". Must be one of the dose buttons. Blank means choose each time.', usual),
         el('div', { class: 'field' }, 'Set times', el('span', { class: 'hint', text: 'Leave empty for "as needed".' }), timesBox,
           el('div', { class: 'btnrow' }, btn('Add a time', 'plain small', function () { addTime(''); }))),
         field('Minimum gap (hours)', 'Blank means not set.', gap),

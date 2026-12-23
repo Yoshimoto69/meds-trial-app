@@ -3,6 +3,7 @@
 A private medication log that installs on a phone as a web app.
 
 - Opens on the dose that is due now. Each "Took it" button asks when: now, a quick "15 min ago" style choice, or a picked time.
+- When several medicines are due at once, "Took all of these" logs them as one row after the dose of each is chosen or skipped.
 - Rolling 24-hour totals, a shared paracetamol limit, minimum gaps and the earliest next time for each medicine.
 - A dose that is too soon or over a limit gets a red, flashing stop screen with an alarm. It can still be logged, but only after choosing a reason, ticking that the rule is understood and typing a code: the one shown, or your own from Settings. The reason is written in that dose's note.
 - Log with a column per medicine plus bowels, pain and notes. Edit, delete and undo.

@@ -82,12 +82,16 @@
         return (m[1].length < 2 ? '0' : '') + m[1] + ':' + m[2];
       }).filter(Boolean);
     times = times.filter(function (s, k) { return times.indexOf(s) === k; }).sort();
+    if (!doses.length) doses = [1];
+    var usual = num(raw.usual);
+    if (doses.indexOf(usual) < 0) usual = null;
     return {
       id: String(raw.id || ('m' + i + '-' + Math.random().toString(36).slice(2, 8))),
       name: String(raw.name || '').trim() || 'Medicine',
       strength: String(raw.strength || '').trim(),
       unit: String(raw.unit || '').trim() || 'tablet',
-      doses: doses.length ? doses : [1],   // button sizes only, not a limit
+      doses: doses,                         // button sizes only, not a limit
+      usual: usual,                         // dose preselected when several medicines are logged together; null means choose
       times: times,                         // "HH:MM" set times; empty means as needed
       minGapH: num(raw.minGapH),
       maxPer24: num(raw.maxPer24),
@@ -276,6 +280,20 @@
     }
 
     if (med.caution) out.push({ code: 'caution', text: med.caution });
+    return out;
+  }
+
+  /* Warnings for several medicines logged together at time T. Each is judged with the ones
+     listed before it counted as taken, so two that clash with each other are caught. */
+  function checkTogether(config, entries, items, T) {
+    var soFar = {}, out = [];
+    items.forEach(function (it) {
+      var temp = Object.keys(soFar).length
+        ? entries.concat([{ id: '~together', t: T, doses: soFar, bowels: null, pain: null, note: '' }]) : entries;
+      out.push({ medId: it.medId, qty: it.qty, warnings: check(config, temp, it.medId, it.qty, T) });
+      soFar = Object.assign({}, soFar);
+      soFar[it.medId] = (soFar[it.medId] || 0) + it.qty;
+    });
     return out;
   }
 
@@ -593,7 +611,7 @@
     medLabel: medLabel, dayStart: dayStart,
     normaliseMed: normaliseMed, normaliseConfig: normaliseConfig, normaliseEntry: normaliseEntry, findMed: findMed,
     flatDoses: flatDoses, dosesBefore: dosesBefore, lastDose: lastDose, total24: total24, paraTotal24: paraTotal24,
-    gapRules: gapRules, check: check, entryWarnings: entryWarnings, whenFits: whenFits, earliestNext: earliestNext,
+    gapRules: gapRules, check: check, checkTogether: checkTogether, entryWarnings: entryWarnings, whenFits: whenFits, earliestNext: earliestNext,
     activeNotes: activeNotes, slots: slots, dueNow: dueNow, nextUp: nextUp,
     entryText: entryText, totalsLines: totalsLines, buildCopyText: buildCopyText,
     reminders: reminders, parseWall: parseWall, encodeLog: encodeLog, decodeLog: decodeLog, mergeEntries: mergeEntries,

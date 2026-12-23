@@ -381,3 +381,25 @@ test('adding rows to a log skips the ones already there', () => {
   const r = L.mergeEntries([a], [again, b]);
   assert.deepEqual([r.added, r.skipped, r.entries.length], [1, 1, 2]);
 });
+
+test('medicines logged together are checked against each other as well as the log', () => {
+  const t = at(8);
+  // Two paracetamol products in one go: the second is too soon after the first, and 2 + 2 stays under 4,000 mg
+  let r = L.checkTogether(config, [], [{ medId: 'pa', qty: 2 }, { medId: 'pb', qty: 2 }], t);
+  assert.deepEqual(r.map((x) => codes(x.warnings)), [[], ['too-soon']]);
+  // Two opioids in one go: the shared gap applies to the second
+  r = L.checkTogether(config, [], [{ medId: 'oa', qty: 1 }, { medId: 'ob', qty: 1 }], t);
+  assert.deepEqual(r.map((x) => codes(x.warnings)), [[], ['opioid-gap']]);
+  // Nothing clashes: no warnings, and the log itself still counts
+  r = L.checkTogether(config, [dose('pa', 2, at(5))], [{ medId: 'oa', qty: 1 }, { medId: 'pa', qty: 2 }, { medId: 'lo', qty: 1 }], t);
+  assert.deepEqual(r.map((x) => codes(x.warnings)), [[], ['too-soon'], ['caution']]);
+  assert.deepEqual(L.checkTogether(config, [], [{ medId: 'oa', qty: 1 }, { medId: 'pa', qty: 2 }], t).map((x) => x.warnings.length), [0, 0]);
+});
+
+test('a usual dose is kept only when it is one of the dose buttons; otherwise it is "choose"', () => {
+  assert.equal(L.normaliseMed({ name: 'A', doses: [1, 2], usual: 2 }, 0).usual, 2);
+  assert.equal(L.normaliseMed({ name: 'A', doses: [1, 2], usual: 3 }, 0).usual, null);
+  assert.equal(L.normaliseMed({ name: 'A', doses: [1, 2] }, 0).usual, null);
+  assert.equal(L.normaliseMed({ name: 'A', doses: '1, 2', usual: '' }, 0).usual, null);
+  assert.deepEqual(L.normaliseMed({ name: 'A' }, 0).doses, [1]);
+});
