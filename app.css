@@ -273,3 +273,18 @@ html[data-theme="dark"] .sheetbox.stop .warnlist li { background: #4a1512; color
   font-size: 1.15rem; font-weight: 700;
 }
 .pick[aria-pressed="true"] { background: var(--green); border-color: var(--green); color: #fff; }
+
+/* the earliest time the rules allow, when it is before the timetable time */
+.dueline.early { color: var(--text); }
+
+/* reading a photo of a handwritten sheet */
+.photoprev canvas { display: block; max-width: 100%; max-height: 32vh; margin: 0 auto 12px; border-radius: 10px; border: 1px solid var(--line); }
+.readrows { margin: 4px 0 14px; }
+.readrow { border-bottom: 1px solid var(--line); padding: 8px 0 2px; }
+.readrow label.check { align-items: flex-start; margin-bottom: 6px; min-height: 0; font-weight: 400; }
+.readrow label.check input { margin-top: 4px; }
+.readrow strong { display: block; }
+.readrow .rowtext { display: block; }
+.readrow .flag { margin: 0 0 8px; font-size: .95rem; }
+.readrow.held { background: transparent; }
+html[data-theme="dark"] .dueline.early { color: var(--text); }

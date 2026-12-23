@@ -403,3 +403,72 @@ test('a usual dose is kept only when it is one of the dose buttons; otherwise it
   assert.equal(L.normaliseMed({ name: 'A', doses: '1, 2', usual: '' }, 0).usual, null);
   assert.deepEqual(L.normaliseMed({ name: 'A' }, 0).doses, [1]);
 });
+
+test('reminders: a timetable medicine is also flagged when its own gap allows it well before the set time', () => {
+  const c = L.normaliseConfig({ meds: [{ id: 'tt', name: 'Timetabled', doses: [1, 2], times: ['08:00', '14:00'], minGapH: 4 }] });
+  const pick = (r) => r.map((x) => [x.kind, x.phase, L.fmtTime(x.t)]);
+  let log = [dose('tt', 1, at(8, 21))];
+  assert.deepEqual(pick(L.reminders(c, log, at(11, 40), 30)), []);
+  assert.deepEqual(pick(L.reminders(c, log, at(11, 55), 30)), [['can', 'soon', '12:21 pm']]);
+  assert.deepEqual(pick(L.reminders(c, log, at(12, 30), 30)), [['can', 'now', '12:21 pm']]);
+  assert.deepEqual(pick(L.reminders(c, log, at(13, 35), 30)), [['due', 'soon', '2:00 pm']]);
+  // Allowed only after the set time: the set time itself moves, and there is one reminder, not two
+  log = [dose('tt', 1, at(10, 45))];
+  assert.deepEqual(pick(L.reminders(c, log, at(14, 20), 30)), [['due', 'soon', '2:45 pm']]);
+  // Allowed 15 minutes before the set time: too close to be worth a second reminder
+  log = [dose('tt', 1, at(9, 45))];
+  assert.deepEqual(pick(L.reminders(c, log, at(13, 40), 30)), [['due', 'soon', '2:00 pm']]);
+});
+
+test('photo reading: the request names the medicines by key, today\'s date and the person\'s notes, and nothing from the log', () => {
+  const c = L.normaliseConfig({ meds: config.meds.concat([{ id: 'gone', name: 'Removed', archived: true }]) });
+  const schema = L.readSchema(c);
+  assert.deepEqual(schema.properties.rows.items.properties.doses.items.properties.medicine.enum, ['pa', 'pb', 'oa', 'ob', 'lo', 'other']);
+  const p = L.readPrompt(c, at(9, 5), '  my 7s have a bar  ');
+  assert.match(p.text, /Today is Tue 10 Mar 2026 \(2026-03-10\), and the time now is 09:05\./);
+  assert.match(p.text, /- key "pa": Para A 500 mg, counted in tablets, usual doses 1 or 2/);
+  assert.match(p.text, /Notes from the person about their handwriting and their sheet:\nmy 7s have a bar/);
+  assert.doesNotMatch(p.text, /Removed/);
+  assert.doesNotMatch(L.readPrompt(c, at(9, 5), '').text, /Notes from the person/);
+  assert.match(p.system, /say in "unsure" exactly what is unclear/);
+});
+
+test('photo reading: returned rows become entries; unclear, future and malformed rows are set aside, never repaired', () => {
+  const out = {
+    comment: ' Bottom of the sheet is cut off. ',
+    rows: [
+      { date: '2026-03-10', time: '8:21', doses: [{ medicine: 'oa', written: 'Op A', qty: 1 }], pain: '', bowels: '', note: 'LB 8-9', unsure: '' },
+      { date: '2026-03-09', time: '17:30', doses: [{ medicine: 'oa', written: 'Op A', qty: 1 }, { medicine: 'pa', written: 'Para', qty: 2 }], pain: '6', bowels: '4', note: '', unsure: 'The 1 could be a 2.' },
+      { date: '2026-03-10', time: '07:00', doses: [{ medicine: 'other', written: 'Ibu 200', qty: 2 }, { medicine: 'nope', written: '', qty: 1 }], pain: '5-6', bowels: 'none', note: 'with food', unsure: '' },
+      { date: '2026-03-10', time: '23:00', doses: [], pain: '3', bowels: '', note: '', unsure: '' },
+      { date: '10 March', time: '09:00', doses: [], pain: '', bowels: '', note: '', unsure: '' },
+      { date: '2026-03-10', time: '25:00', doses: [], pain: '', bowels: '', note: '', unsure: '' },
+      { date: '2026-03-10', time: '06:00', doses: [{ medicine: 'pa', written: 'Para', qty: 0 }], pain: '', bowels: '', note: '', unsure: '' }
+    ]
+  };
+  const r = L.rowsFromRead(out, config, at(12, 0));
+  assert.equal(r.comment, 'Bottom of the sheet is cut off.');
+  assert.deepEqual(r.rows.map((x) => L.fmtDay(x.entry.t) + ' ' + L.fmtTime(x.entry.t)), ['Mon 9 Mar 5:30 pm', 'Tue 10 Mar 7:00 am', 'Tue 10 Mar 8:21 am', 'Tue 10 Mar 11:00 pm']);
+  const [a, b, c2, d] = r.rows;
+  assert.deepEqual([a.entry.doses, a.entry.pain, a.entry.bowels, a.unsure], [{ oa: 1, pa: 2 }, 6, 4, 'The 1 could be a 2.']);
+  assert.deepEqual([b.entry.doses, b.entry.pain, b.entry.bowels], [{}, null, 'none']);
+  assert.equal(b.entry.note, 'with food · Not matched to a medicine: Ibu 200 x2, unknown medicine x1');
+  assert.deepEqual(b.unmatched, ['Ibu 200', 'unknown medicine']);
+  assert.deepEqual([c2.entry.doses, c2.entry.note, c2.unsure, c2.future], [{ oa: 1 }, 'LB 8-9', '', false]);
+  assert.equal(d.future, true);
+  assert.deepEqual(r.skipped, ['10 March 09:00: the date or time could not be used', '2026-03-10 25:00: the date or time could not be used', '2026-03-10 06:00: a dose had no usable number']);
+  assert.throws(() => L.rowsFromRead({ nothing: true }, config, at(12, 0)));
+});
+
+test('photo reading: a row already in the log is recognised even when the logged time is a few minutes out', () => {
+  const log = [dose('oa', 1, at(8, 23)), { id: 'x', t: at(17, 30), doses: { oa: 1, pa: 2 }, bowels: null, pain: null, note: '' }, dose('oa', 1, at(16, 50))];
+  const row = (doses, t) => ({ id: 'r', t, doses, bowels: null, pain: null, note: '' });
+  assert.equal(L.similarEntry(log, row({ oa: 1 }, at(8, 21)), 20 * MIN).t, at(8, 23));
+  assert.equal(L.similarEntry(log, row({ oa: 2 }, at(8, 21)), 20 * MIN).t, at(8, 23));     // same medicine, different count: still shown as a match to check
+  assert.equal(L.similarEntry(log, row({ oa: 1 }, at(8, 50)), 20 * MIN), null);
+  assert.equal(L.similarEntry(log, row({ oa: 1, pa: 2 }, at(17, 25)), 20 * MIN).t, at(17, 30));
+  assert.equal(L.similarEntry(log, row({ pa: 2 }, at(8, 21)), 20 * MIN), null);
+  assert.equal(L.similarEntry(log, row({ oa: 1 }, at(17, 5)), 20 * MIN).t, at(16, 50));   // the nearer of two candidates
+  assert.equal(L.similarEntry(log, row({}, at(8, 23)), 20 * MIN).t, at(8, 23));
+  assert.equal(L.similarEntry(log, row({}, at(8, 21)), 20 * MIN), null);
+});

@@ -432,6 +432,7 @@
   /* ---------- reminders ---------- */
 
   var REMIND_NOW_FOR = 15 * MIN;   // how long a "now" reminder stays up
+  var REMIND_CAN_AHEAD = 30 * MIN; // a timetable medicine gets its own "can take" reminder when allowed this much before its set time
 
   /* Reminders that are live at `now`.
      - A medicine with set times: its next dose, at the time it can really be taken.
@@ -443,30 +444,31 @@
     var past = dosesBefore(entries, now);
     var ref = past.length ? past[past.length - 1].t : null;
     var sl = slots(config, entries, now);
-    config.meds.forEach(function (med) {
-      if (med.archived || med.remind === false) return;
-      var target = null, kind = 'can';
-      if (med.times.length) {
-        var s = sl.filter(function (x) { return x.medId === med.id && (x.state === 'upcoming' || x.state === 'due'); })[0];
-        if (s) { target = s.eff; kind = 'due'; }
-      } else if (ref !== null) {
-        var own = lastDose(past, med.id);
-        if (!own || own.t <= now - DAY) return;
-        var r = earliestNext(config, entries, med.id, ref);
-        if (r.known && !r.ready && !r.never) target = r.t;
-      }
-      if (target === null) return;
+    function add(med, target, kind) {
       var phase = null;
       if (now >= target) { if (now <= target + REMIND_NOW_FOR) phase = 'now'; }
       else if (now >= target - lead) phase = 'soon';
       if (phase) out.push({ key: med.id + '|' + target + '|' + phase, medId: med.id, t: target, phase: phase, kind: kind });
+    }
+    // When the medicine's own gaps and limits next allow a dose, judged at the last dose logged.
+    function allowedFrom(med) {
+      if (ref === null) return null;
+      var own = lastDose(past, med.id);
+      if (!own || own.t <= now - DAY) return null;
+      var r = earliestNext(config, entries, med.id, ref);
+      return r.known && !r.ready && !r.never ? r.t : null;
+    }
+    config.meds.forEach(function (med) {
+      if (med.archived || med.remind === false) return;
+      var can = allowedFrom(med);
+      if (!med.times.length) { if (can !== null) add(med, can, 'can'); return; }
+      var s = sl.filter(function (x) { return x.medId === med.id && (x.state === 'upcoming' || x.state === 'due'); })[0];
+      // A set time is the timetable, not the earliest the rules allow: say so when the rules allow it well before.
+      if (can !== null && (!s || can <= s.eff - REMIND_CAN_AHEAD)) add(med, can, 'can');
+      if (s) add(med, s.eff, 'due');
     });
     return out.sort(function (a, b) { return a.t - b.t; });
   }
-
-  /* ---------- bringing in a log kept elsewhere ---------- */
-
-  // "2026-12-21T03:00" as a time on this device's own clock.
   function parseWall(str) {
     var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(String(str));
     if (!m) throw new Error('Bad time: ' + str);
@@ -478,9 +480,8 @@
   /* payload: { meds: { key: name }, entries: [{ w: wall time, d: { key: qty }, p: pain, b: bowels, n: note }] }
      Each key is matched to a medicine by id, then by name. A dose whose medicine cannot be
      matched is not dropped silently: it is written into that row's note and listed in `unmatched`. */
-  function decodeLog(s, config) {
-    var payload = JSON.parse(b64uDecode(s));
-    if (!payload || !Array.isArray(payload.entries) || !payload.entries.length) throw new Error('No entries in link');
+  // Rows written as { w: 'YYYY-MM-DDTHH:MM', d: { key: qty }, p, b, n } become log entries; keys match a medicine by id, then by name.
+  function importRows(payload, config) {
     var names = payload.meds || {}, unmatched = [];
     function resolve(key) {
       var byId = findMed(config, key);
@@ -503,7 +504,114 @@
       var note = [e.n || '', extra.length ? 'Not matched to a medicine: ' + extra.join(', ') : ''].filter(Boolean).join(' · ');
       return normaliseEntry({ id: 'i' + i + '-' + Math.random().toString(36).slice(2, 8), t: parseWall(e.w), doses: doses, pain: e.p, bowels: e.b, note: note });
     });
-    return { entries: entries.sort(function (a, b) { return a.t - b.t; }), unmatched: unmatched };
+    return { entries: entries, unmatched: unmatched };
+  }
+  function decodeLog(s, config) {
+    var payload = JSON.parse(b64uDecode(s));
+    if (!payload || !Array.isArray(payload.entries) || !payload.entries.length) throw new Error('No entries in link');
+    var r = importRows(payload, config);
+    return { entries: r.entries.sort(function (a, b) { return a.t - b.t; }), unmatched: r.unmatched };
+  }
+
+  /* ---------- reading a photo of a handwritten sheet ----------
+     The app sends the photo to an AI service with the text built here, and gets rows back in the shape of
+     readSchema. Nothing goes into the log until the person has checked the rows. */
+  function readSchema(config) {
+    var keys = config.meds.filter(function (m) { return !m.archived; }).map(function (m) { return m.id; }).concat(['other']);
+    var str = { type: 'string' };
+    return {
+      type: 'object', additionalProperties: false, required: ['rows', 'comment'],
+      properties: {
+        rows: {
+          type: 'array',
+          items: {
+            type: 'object', additionalProperties: false,
+            required: ['date', 'time', 'doses', 'pain', 'bowels', 'note', 'unsure'],
+            properties: {
+              date: str, time: str,
+              doses: {
+                type: 'array',
+                items: {
+                  type: 'object', additionalProperties: false, required: ['medicine', 'written', 'qty'],
+                  properties: { medicine: { type: 'string', enum: keys }, written: str, qty: { type: 'number' } }
+                }
+              },
+              pain: str, bowels: str, note: str, unsure: str
+            }
+          }
+        },
+        comment: str
+      }
+    };
+  }
+  function readPrompt(config, now, notes) {
+    var d = new Date(now), p2 = function (n) { return (n < 10 ? '0' : '') + n; };
+    var today = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
+    var meds = config.meds.filter(function (m) { return !m.archived; }).map(function (m) {
+      return '- key "' + m.id + '": ' + medLabel(m) + ', counted in ' + m.unit + 's, usual doses ' + m.doses.map(fmtNum).join(' or ');
+    });
+    var system = [
+      'You are transcribing a photo of a handwritten medication log sheet for the person who wrote it. Each row you return is shown to them to check before it goes into the medication log on their phone, and that log is used to work out when their next dose is allowed. A wrong time or dose in it matters more than a missing row, so accuracy comes before completeness.',
+      'Return one row for each handwritten line that records something taken or noted at a time. Do not invent rows, and do not fill a gap from what would be usual: transcribe what is written.',
+      'When a digit, a time, a date or a medicine name is unclear, overwritten or could be read two ways, still give your best reading, and say in "unsure" exactly what is unclear and what the other reading is. Leave "unsure" empty only when you are confident of the whole row. The app holds back every row with something in "unsure" until the person has looked at it, so flagging costs little and a confident wrong reading costs a lot.',
+      'date: YYYY-MM-DD. The sheet usually gives the day as a heading or in the margin, often without the year; rows under a heading share its date. Every row is on or before today, so choose the most recent date that fits. If a row\'s date cannot be worked out, give your best reading and say so in "unsure".',
+      'time: HH:MM on the 24-hour clock. If the sheet does not show whether a time is am or pm and the order of the rows does not settle it, say so in "unsure".',
+      'doses: one item for each medicine taken in that row. "medicine" is the key of the matching medicine from the list in the message, or "other" when it matches none of them. "written" is the name as it is written on the sheet. "qty" is how many were taken (tablets, capsules, mL: the unit the list counts in), not milligrams: "2 x 500 mg" is 2. If only a total in milligrams is written, convert it only when the strength in the list makes the count certain, and otherwise say so in "unsure". A row with no medicine has an empty list.',
+      'pain: a single whole number from 0 to 10 when exactly one is written for the row, as text, for example "6". Otherwise leave it empty and copy what is written about pain into "note", for example "Pain 5-6".',
+      'bowels: "none" when the row says there was no bowel movement, or a stool type number from "1" to "7" when one is written. Otherwise empty.',
+      'note: any other handwritten remark on the row, copied as written. Empty if there is none.',
+      'comment: one or two sentences only if something about the whole photo matters, for example that part of the sheet is cut off, blurred or in shadow, or that the photo does not show a medication log. Otherwise empty.'
+    ].join('\n\n');
+    var text = [
+      'Today is ' + fmtDay(now, true) + ' (' + today + '), and the time now is ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + '.',
+      'The medicines in the app:\n' + meds.join('\n'),
+      String(notes || '').trim() ? 'Notes from the person about their handwriting and their sheet:\n' + String(notes).trim() : '',
+      'Transcribe the sheet in the photo.'
+    ].filter(Boolean).join('\n\n');
+    return { system: system, text: text };
+  }
+  // The rows the service returned, checked and turned into log entries. Anything malformed is set aside, never repaired.
+  function rowsFromRead(output, config, now) {
+    var rows = [], skipped = [];
+    if (!output || !Array.isArray(output.rows)) throw new Error('No rows in the reading');
+    output.rows.forEach(function (r) {
+      r = r || {};
+      var dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(r.date || '').trim()), tm = /^(\d{1,2}):(\d{2})$/.exec(String(r.time || '').trim());
+      var label = [r.date, r.time].filter(Boolean).join(' ') || 'a row with no date or time';
+      if (!dm || !tm || +dm[2] < 1 || +dm[2] > 12 || +dm[3] < 1 || +dm[3] > 31 || +tm[1] > 23 || +tm[2] > 59) {
+        skipped.push(label + ': the date or time could not be used');
+        return;
+      }
+      var d = {}, names = {}, bad = false;
+      (Array.isArray(r.doses) ? r.doses : []).forEach(function (x, i) {
+        x = x || {};
+        var q = Number(x.qty);
+        if (!isFinite(q) || q <= 0) { bad = true; return; }
+        var med = x.medicine !== 'other' ? findMed(config, x.medicine) : null;
+        var key = med && !med.archived ? med.id : '~' + i;
+        if (!med || med.archived) names[key] = String(x.written || 'unknown medicine').trim() || 'unknown medicine';
+        d[key] = (d[key] || 0) + q;
+      });
+      if (bad) { skipped.push(label + ': a dose had no usable number'); return; }
+      var wall = dm[1] + '-' + dm[2] + '-' + dm[3] + 'T' + (tm[1].length < 2 ? '0' : '') + tm[1] + ':' + tm[2];
+      var got = importRows({ meds: names, entries: [{ w: wall, d: d, p: r.pain, b: r.bowels, n: String(r.note || '').trim() }] }, config);
+      var entry = got.entries[0];
+      rows.push({ entry: entry, unsure: String(r.unsure || '').trim(), future: entry.t > now, unmatched: got.unmatched });
+    });
+    rows.sort(function (a, b) { return a.entry.t - b.entry.t; });
+    return { rows: rows, skipped: skipped, comment: String(output.comment || '').trim() };
+  }
+  /* An entry already in the log that looks like the same event as `e`: within `windowMs` of it and holding every
+     medicine in it. A row with no medicine only matches the same minute. The nearest one wins. */
+  function similarEntry(entries, e, windowMs) {
+    var ids = Object.keys(e.doses), best = null;
+    entries.forEach(function (x) {
+      var gap = Math.abs(x.t - e.t);
+      if (gap > windowMs) return;
+      if (ids.length ? !ids.every(function (id) { return x.doses[id]; }) : gap !== 0) return;
+      if (!best || gap < Math.abs(best.t - e.t)) best = x;
+    });
+    return best;
   }
 
   function sameEntry(a, b) {
@@ -614,7 +722,7 @@
     gapRules: gapRules, check: check, checkTogether: checkTogether, entryWarnings: entryWarnings, whenFits: whenFits, earliestNext: earliestNext,
     activeNotes: activeNotes, slots: slots, dueNow: dueNow, nextUp: nextUp,
     entryText: entryText, totalsLines: totalsLines, buildCopyText: buildCopyText,
-    reminders: reminders, parseWall: parseWall, encodeLog: encodeLog, decodeLog: decodeLog, mergeEntries: mergeEntries,
+    reminders: reminders, parseWall: parseWall, encodeLog: encodeLog, decodeLog: decodeLog, importRows: importRows, readSchema: readSchema, readPrompt: readPrompt, rowsFromRead: rowsFromRead, similarEntry: similarEntry, mergeEntries: mergeEntries,
     encodeSetup: encodeSetup, decodeSetup: decodeSetup, parseBackup: parseBackup, makeBackup: makeBackup
   };
 });
