@@ -4,7 +4,7 @@
   'use strict';
   var L = window.MedsLogic;
   var KEY = 'meds.v1';
-  var VERSION = '1.6.0';
+  var VERSION = '1.7.0';
 
   // What a fresh install starts with. Real medicines come from Settings or a setup link.
   var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
@@ -15,7 +15,7 @@
     ['5', 'Type 5: soft blobs'], ['6', 'Type 6: mushy'], ['7', 'Type 7: watery']
   ];
 
-  var S = { config: null, entries: [], undo: [], theme: 'auto', lastBackup: null, prefs: null };
+  var S = { config: null, entries: [], undo: [], theme: 'auto', lastBackup: null, prefs: null, fixes: [] };
   var view = 'now';
   var logLimit = 200;
   var storageOk = true;
@@ -40,6 +40,7 @@
         S.undo = Array.isArray(o.undo) ? o.undo : [];
         S.theme = o.theme === 'light' || o.theme === 'dark' ? o.theme : 'auto';
         S.prefs = normalisePrefs(o.prefs);
+        S.fixes = L.normaliseFixes(o.fixes);
         S.lastBackup = o.lastBackup || null;
         return;
       } catch (e) {
@@ -49,6 +50,7 @@
     S.config = L.normaliseConfig(STARTER);
     S.entries = [];
     S.prefs = normalisePrefs(null);
+    S.fixes = [];
   }
 
   // Reminder and alarm choices for this phone. Reminders are off until switched on in Settings.
@@ -64,7 +66,7 @@
   }
 
   function save() {
-    var ok = writeStore(JSON.stringify({ v: 1, config: S.config, entries: S.entries, undo: S.undo, theme: S.theme, lastBackup: S.lastBackup, prefs: S.prefs }));
+    var ok = writeStore(JSON.stringify({ v: 1, config: S.config, entries: S.entries, undo: S.undo, theme: S.theme, lastBackup: S.lastBackup, prefs: S.prefs, fixes: S.fixes }));
     if (!ok && storageOk === false && !save.warned) {
       save.warned = true;
       toast('This browser is not saving data. Open Meds in Chrome.');
@@ -358,6 +360,11 @@
     var doses = L.dosesBefore(S.entries, now);
     var last = L.lastDose(doses, med.id);
     var tot = L.total24(doses, med.id, now);
+    // The latest dose in the last 24 hours of a different product that also holds paracetamol.
+    var otherPara = !med.paraMg ? null : doses.filter(function (d) {
+      var m = L.findMed(S.config, d.medId);
+      return m && m.paraMg && m.id !== med.id && d.t > now - L.DAY;
+    }).pop() || null;
     var chipText = med.times.length ? med.times.map(function (hm) { return L.fmtTime(slotMs(now, hm)); }).join(', ') : 'as needed';
     var card = el('section', { class: 'card' + (slot ? ' due' : ''), 'data-med': med.id },
       el('div', { class: 'cardhead' }, el('h3', { text: L.medLabel(med) }), el('span', { class: 'chip', text: chipText })));
@@ -381,6 +388,12 @@
       if (bits.length) card.appendChild(el('p', { class: 'muted', text: bits.join(' ') }));
     }
     if (med.caution) card.appendChild(el('p', { class: 'flag', text: med.caution }));
+    if (otherPara) {
+      // The other paracetamol product is a separate card, but its doses count here too: say so on this card.
+      var om = L.findMed(S.config, otherPara.medId);
+      card.appendChild(el('p', { class: 'flag info', 'data-fact': 'other-para', text: 'Paracetamol also taken as ' + L.medLabel(om) + ': ' + L.fmtQty(otherPara.qty, om.unit) +
+        ' at ' + L.fmtWhen(otherPara.t, now) + ' (' + L.fmtDur(now - otherPara.t) + ' ago). It counts towards the gap and the shared limit on this card.' }));
+    }
     L.activeNotes(S.config, S.entries, med.id, now).forEach(function (a) {
       card.appendChild(el('p', { class: 'flag info', text: L.medLabel(a.med) + ' still active: taken ' + L.fmtWhen(a.takenT, now) + ' (until ' + L.fmtWhen(a.until, now) + ')' }));
     });
@@ -390,8 +403,13 @@
       el('dt', { text: 'Last dose' }), el('dd', null, last
         ? [L.fmtWhen(last.t, now), el('small', { text: L.fmtQty(last.qty, med.unit) + ' · ' + L.fmtDur(now - last.t) + ' ago' })]
         : el('span', { class: 'notset', text: 'none logged' })),
-      el('dt', { text: 'Last 24 h' }), el('dd', null, L.fmtQty(tot, med.unit), el('small', null, 'Limit: ', med.maxPer24 === null ? notSet() : L.fmtNum(med.maxPer24))),
-      el('dt', { text: 'Min gap' }), el('dd', null, med.minGapH === null ? notSet() : L.fmtNum(med.minGapH) + ' h')));
+      el('dt', { text: 'Last 24 h' }), el('dd', null, L.fmtQty(tot, med.unit), el('small', null, 'Limit: ', med.maxPer24 === null ? notSet() : L.fmtNum(med.maxPer24)),
+        med.paraMg ? el('small', { text: 'All paracetamol: ' + L.fmtNum(L.paraTotal24(S.config, doses, now)) + (S.config.paraLimitMg === null ? ' mg' : ' of ' + L.fmtNum(S.config.paraLimitMg) + ' mg') }) : null),
+      el('dt', { text: 'Min gap' }), el('dd', null, med.minGapH === null ? notSet() : L.fmtNum(med.minGapH) + ' h',
+        // A gap also runs from the last dose of any other paracetamol product: say which, and how long.
+        L.gapRules(S.config, med).filter(function (r) { return r.kind === 'para' && !r.from.archived; }).map(function (r) {
+          return el('small', { text: L.fmtNum(r.gapH) + ' h after ' + r.from.name });
+        }))));
 
     var row = el('div', { class: 'btnrow' });
     med.doses.forEach(function (q) {
@@ -437,6 +455,7 @@
     due.forEach(function (s) { dueByMed[s.medId] = s; });   // latest slot per medicine
 
     if (!storageOk) main.appendChild(el('p', { class: 'flag', text: 'This browser is not saving data. Anything you log here will be lost. Open Meds in Chrome.' }));
+    photoCards(now).forEach(function (c) { main.appendChild(c); });
     if (meds.length === 1 && meds[0].id === 'example' && !S.entries.length) {
       main.appendChild(el('section', { class: 'card quiet' }, el('p', null, el('strong', { text: 'Welcome. ' }), 'Add your medicines in Settings, or open your setup link.')));
     }
@@ -481,8 +500,8 @@
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
   }
 
-  function editEntry(existing) {
-    var draft = existing ? JSON.parse(JSON.stringify(existing)) : { id: null, t: nowMinute(), doses: {}, bowels: null, pain: null, note: '' };
+  // The fields of one log row. Used to add or edit a row in the log, and to change a row read from a photo.
+  function entryFields(draft) {
     var when = el('input', { type: 'datetime-local', value: toLocalInput(draft.t) });
     var meds = S.config.meds.filter(function (m) { return !m.archived || draft.doses[m.id]; });
     var steppers = meds.map(function (m) {
@@ -506,12 +525,23 @@
     for (var i = 0; i <= 10; i++) painOpts.push(el('option', { value: String(i), selected: draft.pain === i }, i + (i === 0 ? ' (none)' : i === 10 ? ' (worst)' : '')));
     var pain = el('select', null, painOpts);
     var note = el('textarea', { value: draft.note || '', rows: '3' });
+    return {
+      body: [field('When', null, when),
+        meds.length ? el('div', { class: 'field' }, 'Medicines taken', steppers) : null,
+        field('Bowels', 'Bristol stool type', bowels), field('Pain', '0 to 10', pain), field('Notes', null, note)],
+      collect: function (id) {
+        var t = new Date(when.value).getTime();
+        if (!isFinite(t)) { toast('Set the date and time.'); return null; }
+        return L.normaliseEntry({ id: id, t: t, doses: draft.doses, bowels: bowels.value, pain: pain.value, note: note.value.trim() });
+      }
+    };
+  }
+  function emptyEntry(e) { return !Object.keys(e.doses).length && e.bowels === null && e.pain === null && !e.note; }
 
-    function collect() {
-      var t = new Date(when.value).getTime();
-      if (!isFinite(t)) { toast('Set the date and time.'); return null; }
-      return L.normaliseEntry({ id: existing ? existing.id : null, t: t, doses: draft.doses, bowels: bowels.value, pain: pain.value, note: note.value.trim() });
-    }
+  function editEntry(existing) {
+    var draft = existing ? JSON.parse(JSON.stringify(existing)) : { id: null, t: nowMinute(), doses: {}, bowels: null, pain: null, note: '' };
+    var form = entryFields(draft);
+    function collect() { return form.collect(existing ? existing.id : null); }
     function commit(entry) {
       closeSheet();
       if (existing) {
@@ -526,7 +556,7 @@
     function onSave() {
       var entry = collect();
       if (!entry) return;
-      if (!Object.keys(entry.doses).length && entry.bowels === null && entry.pain === null && !entry.note) { toast('Nothing to save yet.'); return; }
+      if (emptyEntry(entry)) { toast('Nothing to save yet.'); return; }
       var changed = !existing || existing.t !== entry.t || JSON.stringify(existing.doses) !== JSON.stringify(entry.doses);
       var others = S.entries.filter(function (e) { return !existing || e.id !== existing.id; }).concat(entry);
       var warnings = changed ? L.entryWarnings(S.config, others, entry) : [];
@@ -550,9 +580,7 @@
     }
 
     openSheet(existing ? 'Edit entry' : 'Add entry',
-      [field('When', null, when),
-        meds.length ? el('div', { class: 'field' }, 'Medicines taken', steppers) : null,
-        field('Bowels', 'Bristol stool type', bowels), field('Pain', '0 to 10', pain), field('Notes', null, note)],
+      form.body,
       [btn('Cancel', 'plain', closeSheet), existing ? btn('Delete', 'danger', onDelete) : null, btn('Save', '', onSave)]);
   }
 
@@ -652,7 +680,7 @@
   function backup() {
     var now = Date.now(), d = new Date(now), p = function (n) { return (n < 10 ? '0' : '') + n; };
     var name = 'meds-backup-' + d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + '.json';
-    var url = URL.createObjectURL(new Blob([L.makeBackup(S.config, S.entries, now)], { type: 'application/json' }));
+    var url = URL.createObjectURL(new Blob([L.makeBackup(S.config, S.entries, now, S.fixes)], { type: 'application/json' }));
     var a = el('a', { href: url, download: name });
     document.body.appendChild(a);
     a.click();
@@ -676,6 +704,7 @@
           el('p', { class: 'flag', text: 'This replaces the ' + S.entries.length + ' log entries and all settings on this phone now. Undo is available straight afterwards.' })],
         [btn('Cancel', 'plain', closeSheet), btn('Restore', 'warn', function () {
           closeSheet();
+          if (data.fixes.length && !S.fixes.length) S.fixes = data.fixes;
           replaceAll(data.config, data.entries, 'restore from backup');
           toast('Backup restored.', 'Undo', undo);
         })]);
@@ -711,13 +740,16 @@
 
   /* ---------- reading a photo of a handwritten sheet ----------
      The only part of the app that talks to a server. It is off until the person saves their own key, and the
-     rows that come back are shown for checking: nothing is added to the log without a tick. */
+     rows that come back are shown for checking: nothing is added to the log without a tick. A photo taken with
+     no connection is kept on the phone and read later, and a row the person changes is kept as a correction. */
 
   var AI_KEY = KEY + '.aikey';       // kept apart from the saved state, so it never reaches a backup or a setup link
-  var PHOTO_SENT = 'Reading a photo sends it to Anthropic\'s AI service, with your medicine names, strengths and dose sizes and the notes above. ' +
-    'Your log is not sent, and Meds does not keep the photo. The service bills your key for each photo.';
+  var PHOTO_SENT = 'Reading a photo sends it to Anthropic\'s AI service, with your medicine names, strengths and dose sizes, the notes above and your saved corrections. ' +
+    'Your log is not sent. A photo is kept on this phone only until it has been read. The service bills your key for each photo.';
   var PHOTO_MAX = 2576;              // longest side the service reads at full detail
   var SIMILAR_WINDOW = 20 * L.MIN;   // a row this close to a logged one, with the same medicines, is treated as the same event
+  var PHOTO_WAITING_MAX = 8;         // photos kept unread at once
+  var PHOTO_TRIES = 6;               // after this many failed tries a photo waits for the person to ask again
 
   function aiKey() { try { return window.localStorage.getItem(AI_KEY) || ''; } catch (e) { return ''; } }
   function setAiKey(v) {
@@ -755,8 +787,161 @@
         c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
         if (bmp.close) bmp.close();
         var url = c.toDataURL('image/jpeg', 0.9);
-        return { canvas: c, data: url.slice(url.indexOf(',') + 1), mediaType: 'image/jpeg' };
+        return url.slice(url.indexOf(',') + 1);
       }, function () { throw new Error('photo'); });
+  }
+  // When the photo was taken, as far as the file says: a photo chosen from the gallery may be days old,
+  // and the dates on the sheet are worked out from it.
+  function photoTime(file) {
+    var now = Date.now(), t = Number(file && file.lastModified);
+    return t > now - 60 * L.DAY && t <= now ? t : now;
+  }
+
+  /* ---------- photos waiting to be read ----------
+     Each photo is kept on this phone, in the browser's own database, from when it is taken until its rows
+     have been dealt with. One record: { id, t (when taken), data (JPEG, until read), state, tries, last, err, out }.
+     state: 'wait' to be read; 'stuck' could not be read and waits for the person; 'read' rows ready to check. */
+
+  var Q = [], qReady = false, qBusy = null, qDb = null, qChain = Promise.resolve();
+  function qOpen() {
+    if (!qDb) {
+      qDb = new Promise(function (resolve, reject) {
+        var r;
+        try { r = window.indexedDB.open('meds-photos', 1); } catch (e) { reject(e); return; }
+        r.onupgradeneeded = function () { r.result.createObjectStore('photos', { keyPath: 'id' }); };
+        r.onsuccess = function () { resolve(r.result); };
+        r.onerror = function () { reject(r.error); };
+      });
+    }
+    return qDb;
+  }
+  function qTx(mode, work) {
+    return qOpen().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction('photos', mode), req = work(tx.objectStore('photos'));
+        tx.oncomplete = function () { resolve(req ? req.result : undefined); };
+        tx.onerror = tx.onabort = function () { reject(tx.error); };
+      });
+    });
+  }
+  function qLoad() {
+    return qTx('readonly', function (store) { return store.getAll(); }).then(function (all) {
+      var held = Q.filter(function (r) { return r.temp; });      // photos this phone would not store
+      Q = (all || []).concat(held).sort(function (a, b) { return a.t - b.t; });
+    }, function () { /* no database here: photos are held only while Meds is open */ }).then(function () { qReady = true; });
+  }
+  function qPut(rec) {
+    if (Q.every(function (r) { return r.id !== rec.id; })) Q.push(rec);
+    else Q = Q.map(function (r) { return r.id === rec.id ? rec : r; });
+    Q.sort(function (a, b) { return a.t - b.t; });
+    var copy = {};
+    Object.keys(rec).forEach(function (k) { if (k !== 'temp') copy[k] = rec[k]; });
+    return qTx('readwrite', function (store) { store.put(copy); }).then(function () { rec.temp = false; }, function () { rec.temp = true; });
+  }
+  function qDel(id) {
+    Q = Q.filter(function (r) { return r.id !== id; });
+    return qTx('readwrite', function (store) { store.delete(id); }).catch(function () { /* nothing stored to remove */ });
+  }
+  function showQueue() { if (!sheetOpen && view === 'now') render(); }
+
+  function failText(e) {
+    return e && e.kind ? e.message
+      : e && e.message === 'photo' ? 'That photo could not be opened. Try taking it again.'
+        : e && e.message === 'reader' ? 'The photo reader could not be loaded.'
+          : 'The reading came back in a form Meds could not use.';
+  }
+
+  // Reads one photo. Resolves with the record once it has been stored as read, waiting again or stuck.
+  // Reads run one at a time. A read that is cancelled leaves the record as it was.
+  function readRec(rec, signal) {
+    var run = qChain.then(function () {
+      if (signal && signal.aborted) return rec;
+      qBusy = rec.id;
+      showQueue();
+      var prompt = L.readPrompt(S.config, rec.t, S.prefs.readNotes, S.fixes);
+      return loadReader().then(function (ai) {
+        return ai.read({ apiKey: aiKey(), image: rec.data, mediaType: 'image/jpeg', system: prompt.system, text: prompt.text,
+          schema: L.readSchema(S.config), signal: signal });
+      }).then(function (res) {
+        L.rowsFromRead(res.output, S.config, Date.now());      // throws when the answer cannot be used
+        rec.state = 'read'; rec.out = res.output; rec.data = null; rec.err = null;
+        return qPut(rec);
+      }).catch(function (e) {
+        if (e && e.kind === 'cancelled') return null;
+        var kind = e && e.kind ? e.kind : e && e.message === 'reader' ? 'offline' : 'output';
+        var later = kind === 'offline' || kind === 'busy' || kind === 'service';
+        rec.tries = (rec.tries || 0) + 1;
+        rec.last = Date.now();
+        rec.err = { kind: kind, text: failText(e) };
+        rec.state = later && rec.tries < PHOTO_TRIES ? 'wait' : 'stuck';
+        return qPut(rec);
+      }).then(function () { qBusy = null; return rec; });
+    });
+    qChain = run.catch(function () { qBusy = null; });
+    return run;
+  }
+
+  // With a connection and Meds on screen, read the oldest photo that is waiting. Nothing opens by itself:
+  // the Now screen shows that the rows are ready to check.
+  function pump() {
+    if (!qReady || qBusy || document.hidden || navigator.onLine === false || !aiKey()) return;
+    function go() {
+      return qLoad().then(function () {
+        var now = Date.now();
+        var rec = Q.filter(function (r) {
+          return r.state === 'wait' && r.data && now - (r.last || 0) >= Math.min(30, Math.pow(2, r.tries || 0) - 1) * L.MIN;
+        })[0];
+        if (!rec || qBusy) return null;
+        return readRec(rec).then(function (r) {
+          showQueue();
+          if (r.state === 'read' && !sheetOpen) toast('A photo has been read. Check its rows.', 'Check', function () { reviewRec(r); });
+        });
+      });
+    }
+    // If Meds is open twice, only one of them reads.
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request('meds-photo-read', { ifAvailable: true }, function (lock) { return lock ? go() : null; }).catch(function () { /* try again later */ });
+    } else go();
+  }
+
+  function deletePhoto(rec) {
+    var read = rec.state === 'read';
+    openSheet(read ? 'Delete this reading?' : 'Delete this photo?',
+      [el('p', { text: read ? 'Its rows have not been added to your log.' : 'It has not been read. Nothing from it is in your log.' })],
+      [btn('Keep it', 'plain', closeSheet), btn('Delete', 'danger', function () {
+        closeSheet();
+        qDel(rec.id).then(render);
+        toast(read ? 'Reading deleted.' : 'Photo deleted.');
+      })]);
+  }
+
+  // The Now screen says what is waiting: a photo still to read, one that could not be read, or rows to check.
+  function photoCards(now) {
+    return Q.map(function (rec) {
+      var when = 'Photo from ' + L.fmtWhen(rec.t, now), busy = qBusy === rec.id, lines, buttons;
+      if (rec.state === 'read') {
+        var n = 0;
+        try { n = L.rowsFromRead(rec.out, S.config, now).rows.length; } catch (e) { n = 0; }
+        lines = [el('p', null, el('strong', { text: when + ' has been read.' })),
+          el('p', { class: 'muted', text: 'Nothing from it is in your log until you have checked the rows.' })];
+        buttons = [btn(n === 1 ? 'Check 1 row' : 'Check ' + n + ' rows', 'small', function () { reviewRec(rec); }), btn('Delete', 'plain small', function () { deletePhoto(rec); })];
+      } else if (rec.state === 'stuck') {
+        lines = [el('p', null, el('strong', { text: when + ' was not read.' })),
+          el('p', { class: 'flag', text: (rec.err && rec.err.text) || 'It could not be read.' })];
+        buttons = [btn('Try again', 'small', function () { readInFront(rec); }), btn('Delete', 'plain small', function () { deletePhoto(rec); })];
+      } else {
+        var offline = navigator.onLine === false;
+        lines = [el('p', null, el('strong', { text: when + (busy ? ' is being read.' : ' is waiting to be read.') })),
+          el('p', { class: 'muted', text: busy ? 'This can take up to a minute.'
+            : !aiKey() ? 'Photo reading is off. Add a key in Settings to read it.'
+              : offline ? 'There is no connection. It will be read when you are back in range and Meds is open.'
+                : (rec.err && rec.err.text ? rec.err.text + ' ' : '') + 'It will be tried again while Meds is open.' }),
+          rec.temp ? el('p', { class: 'flag', text: 'This phone would not store the photo, so it is kept only while Meds stays open.' }) : null];
+        buttons = [busy || offline || !aiKey() ? null : btn('Read now', 'small', function () { readInFront(rec); }),
+          busy ? null : btn('Delete', 'plain small', function () { deletePhoto(rec); })];
+      }
+      return el('section', { class: 'card quiet', 'data-card': 'photo-' + rec.state, 'data-photo': rec.id }, lines, el('div', { class: 'btnrow' }, buttons));
+    });
   }
 
   function photoStart() {
@@ -766,14 +951,21 @@
         [btn('Not now', 'plain', closeSheet), btn('Open Settings', '', function () { closeSheet(); setView('settings'); })]);
       return;
     }
+    if (Q.filter(function (r) { return r.state !== 'read'; }).length >= PHOTO_WAITING_MAX) {
+      openSheet('Too many photos waiting',
+        [el('p', { text: PHOTO_WAITING_MAX + ' photos are already waiting to be read. Read or delete some of them on the Now screen first.' })],
+        [btn('Close', 'plain', closeSheet)]);
+      return;
+    }
     function chooser(camera) {
       var input = el('input', { type: 'file', accept: 'image/*', capture: camera ? 'environment' : null, hidden: true });
-      input.addEventListener('change', function () { if (input.files[0]) readPhoto(input.files[0]); });
+      input.addEventListener('change', function () { if (input.files[0]) photoPicked(input.files[0]); });
       return input;
     }
     var cam = chooser(true), pick = chooser(false);
     openSheet('Read a photo of your sheet',
       [el('p', { text: 'Photograph the whole sheet square on, in good light, with the dates in view.' }),
+        navigator.onLine === false ? el('p', { class: 'flag info', text: 'There is no connection. Take the photo now and Meds keeps it on this phone, then reads it when you are back in range.' }) : null,
         btn('Take a photo', 'wide', function () { cam.click(); }),
         btn('Choose a photo', 'plain wide', function () { pick.click(); }),
         cam, pick,
@@ -781,101 +973,203 @@
       [btn('Cancel', 'plain', closeSheet)]);
   }
 
-  function readPhoto(file) {
-    if (navigator.onLine === false) {
-      photoFailed({ message: 'There is no connection, and a photo cannot be read without one. Try again when you are back in range.' });
-      return;
-    }
-    var ctrl = window.AbortController ? new AbortController() : null, over = false;
-    var status = el('p', { class: 'big', role: 'status', text: 'Getting the photo ready…' });
+  // The sheet shown while a photo is read with the person waiting. cancelled() runs if they close it first.
+  function readingSheet(data, cancelled) {
+    var status = el('p', { class: 'big', role: 'status', text: data ? 'Reading the handwriting…' : 'Getting the photo ready…' });
     var holder = el('div', { class: 'photoprev' });
+    var ui = {
+      over: false, ctrl: window.AbortController ? new AbortController() : null,
+      show: function (jpeg) { holder.appendChild(el('img', { src: 'data:image/jpeg;base64,' + jpeg, alt: 'The photo of your sheet' })); },
+      say: function (text) { status.textContent = text; }
+    };
     openSheet('Reading your sheet',
       [holder, status, el('p', { class: 'muted small', text: 'This can take up to a minute. Keep Meds open on the screen.' })],
       [btn('Cancel', 'plain', closeSheet)]);
-    onSheetGone = function () { over = true; if (ctrl) ctrl.abort(); };
-    var asked = Date.now();
-    preparePhoto(file).then(function (photo) {
-      if (over) return null;
-      holder.appendChild(photo.canvas);
-      status.textContent = 'Reading the handwriting…';
-      var prompt = L.readPrompt(S.config, asked, S.prefs.readNotes);
-      return loadReader().then(function (ai) {
-        return ai.read({ apiKey: aiKey(), image: photo.data, mediaType: photo.mediaType, system: prompt.system, text: prompt.text,
-          schema: L.readSchema(S.config), signal: ctrl ? ctrl.signal : undefined });
+    if (data) ui.show(data);
+    onSheetGone = function () {
+      if (ui.over) return;
+      ui.over = true;
+      if (ui.ctrl) ui.ctrl.abort();
+      cancelled();
+    };
+    return ui;
+  }
+
+  // A photo just taken or chosen: keep it, then read it straight away if there is a connection.
+  function photoPicked(file) {
+    var rec = null;
+    var ui = readingSheet(null, function () { if (rec) qDel(rec.id).then(showQueue); });
+    preparePhoto(file).then(function (jpeg) {
+      if (ui.over) return null;
+      var now = Date.now();
+      rec = { id: 'p' + now.toString(36) + Math.random().toString(36).slice(2, 7), t: photoTime(file), added: now, data: jpeg, state: 'wait', tries: 0, last: 0, err: null, out: null };
+      ui.show(jpeg);
+      return qPut(rec).then(function () {
+        if (ui.over) { qDel(rec.id); return null; }
+        if (navigator.onLine === false) { ui.over = true; keptSheet(rec, 'There is no connection.'); return null; }
+        ui.say('Reading the handwriting…');
+        return readRec(rec, ui.ctrl ? ui.ctrl.signal : undefined);
       });
-    }).then(function (res) {
-      if (over || !res) return;
-      over = true;
-      reviewRows(L.rowsFromRead(res.output, S.config, Date.now()));
+    }).then(function (r) {
+      if (!r) return;
+      if (ui.over) { qDel(r.id).then(showQueue); return; }      // cancelled while the answer was on its way
+      ui.over = true;
+      afterRead(r);
     }).catch(function (e) {
-      if (over || (e && e.kind === 'cancelled')) return;
-      over = true;
-      photoFailed(e);
+      if (ui.over) return;
+      ui.over = true;
+      photoFailed(null, e);
     });
   }
 
-  function photoFailed(e) {
-    var text = e && e.kind ? e.message
-      : e && e.message === 'photo' ? 'That photo could not be opened. Try taking it again.'
-        : e && e.message === 'reader' ? 'The photo reader could not be loaded. Check the connection and try again.'
-          : e && e.message && !e.name ? e.message
-            : 'The reading came back in a form Meds could not use. Try again.';
+  // "Read now" or "Try again" on a photo that is already kept. Cancelling leaves the photo where it was.
+  function readInFront(rec) {
+    if (qBusy) { toast('A photo is being read. Try again in a moment.'); return; }
+    if (!aiKey()) { photoStart(); return; }
+    if (navigator.onLine === false) { keptSheet(rec, 'There is no connection.'); return; }
+    var ui = readingSheet(rec.data, showQueue);
+    readRec(rec, ui.ctrl ? ui.ctrl.signal : undefined).then(function (r) {
+      if (ui.over) { showQueue(); return; }
+      ui.over = true;
+      afterRead(r);
+    });
+  }
+
+  function afterRead(rec) {
+    if (rec.state === 'read') reviewRec(rec);
+    else if (rec.state === 'wait') keptSheet(rec, rec.err && rec.err.text);
+    else photoFailed(rec);
+  }
+
+  function keptSheet(rec, why) {
+    openSheet('Kept to read later',
+      [why ? el('p', { class: 'flag info', role: 'status', text: why }) : null,
+        el('p', { text: rec.temp ? 'This phone would not store the photo, so it is kept only while Meds stays open. With a connection, Meds reads it and shows the rows for you to check.'
+          : 'The photo is kept on this phone. When there is a connection and Meds is open, it is read and the rows are shown for you to check.' }),
+        el('p', { class: 'muted small', text: 'Nothing was added to your log.' })],
+      [btn('Delete photo', 'danger', function () { closeSheet(); qDel(rec.id).then(render); toast('Photo deleted.'); }), btn('OK', '', closeSheet)]);
+    showKept();
+  }
+  // Behind the sheet, bring the Now screen to where the kept photo is listed, at the top.
+  function showKept() {
+    if (view !== 'now') { view = 'now'; }
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  // rec: a kept photo that could not be read. With no rec, the photo never got as far as being kept.
+  function photoFailed(rec, e) {
+    var key = rec && rec.err && rec.err.kind === 'key';
     openSheet('The photo was not read',
-      [el('p', { class: 'flag', role: 'alert', text: text }), el('p', { class: 'muted small', text: 'Nothing was added to your log.' })],
-      [btn('Close', 'plain', closeSheet),
-        e && e.kind === 'key' ? btn('Open Settings', '', function () { closeSheet(); setView('settings'); }) : btn('Try again', '', photoStart)]);
+      [el('p', { class: 'flag', role: 'alert', text: rec ? rec.err.text : failText(e) }),
+        el('p', { class: 'muted small', text: 'Nothing was added to your log.' + (rec ? ' The photo is still on this phone.' : '') })],
+      rec ? [btn('Delete photo', 'danger', function () { closeSheet(); qDel(rec.id).then(render); toast('Photo deleted.'); }),
+        key ? btn('Open Settings', '', function () { closeSheet(); setView('settings'); }) : btn('Try again', '', function () { readInFront(rec); })]
+        : [btn('Close', 'plain', closeSheet), btn('Try again', '', photoStart)]);
+    if (rec) showKept(); else render();
+  }
+
+  /* ---------- checking the rows read from a photo ---------- */
+
+  function reviewRec(rec) {
+    var res;
+    try { res = L.rowsFromRead(rec.out, S.config, Date.now()); } catch (e) {
+      rec.state = 'stuck'; rec.err = { kind: 'output', text: failText(null) };
+      qPut(rec).then(function () { photoFailed(rec); });
+      return;
+    }
+    res.rows.forEach(function (row) { row.on = !row.future && !row.unsure && !L.similarEntry(S.entries, row.entry, SIMILAR_WINDOW); });
+    reviewRows({ rec: rec, rows: res.rows, skipped: res.skipped, comment: res.comment });
   }
 
   // The rows read from the photo, for the person to check. Only ticked rows are added.
-  function reviewRows(res) {
+  // A row they change here is remembered as a correction, to read their writing better next time.
+  function reviewRows(st) {
     var now = Date.now();
+    function done() { qDel(st.rec.id).then(showQueue); }
     var extras = [
-      res.comment ? el('p', { class: 'flag info', text: 'About the photo: ' + res.comment }) : null,
-      res.skipped.length ? el('p', { class: 'flag', text: 'Left out because they could not be used: ' + res.skipped.join('; ') + '.' }) : null
+      st.comment ? el('p', { class: 'flag info', text: 'About the photo: ' + st.comment }) : null,
+      st.skipped.length ? el('p', { class: 'flag', text: 'Left out because they could not be used: ' + st.skipped.join('; ') + '.' }) : null
     ];
-    if (!res.rows.length) {
+    if (!st.rows.length) {
+      done();
       openSheet('No rows were read', [el('p', { text: 'Nothing on this photo could be read as a row of your sheet.' }), extras,
         el('p', { class: 'muted small', text: 'Nothing was added to your log.' })],
       [btn('Close', 'plain', closeSheet), btn('Try another photo', '', photoStart)]);
       return;
     }
     var add = btn('', 'wide', function () {
-      var picked = items.filter(function (it) { return it.box.checked; }).map(function (it) { return it.row.entry; });
-      var r = L.mergeEntries(S.entries, picked);
+      var picked = st.rows.filter(function (row) { return row.on && !row.future; });
+      var learnt = [];
+      picked.forEach(function (row) { if (row.fixed) learnt = learnt.concat(L.corrections(row.read, row.entry)); });
+      var r = L.mergeEntries(S.entries, picked.map(function (row) { return row.entry; }));
+      if (learnt.length) S.fixes = L.addFixes(S.fixes, learnt, Date.now());
       closeSheet();
+      done();
       replaceAll(S.config, r.entries, 'adding ' + r.added + ' rows from a photo');
       setView('log');
-      toast('Added ' + r.added + (r.added === 1 ? ' row' : ' rows') + ' from the photo' + (r.skipped ? ', skipped ' + r.skipped + ' already there' : '') + '.', 'Undo', undo);
+      toast('Added ' + r.added + (r.added === 1 ? ' row' : ' rows') + ' from the photo' + (r.skipped ? ', skipped ' + r.skipped + ' already there' : '') + '.' +
+        (learnt.length ? ' Your ' + (learnt.length === 1 ? 'change is' : 'changes are') + ' saved to read your writing better next time.' : ''), 'Undo', undo);
     });
     function refresh() {
-      var n = items.filter(function (it) { return it.box.checked; }).length;
+      var n = st.rows.filter(function (row) { return row.on && !row.future; }).length;
       add.textContent = n ? 'Add ' + n + (n === 1 ? ' ticked row' : ' ticked rows') + ' to my log' : 'No rows ticked';
       add.disabled = !n;
     }
-    var items = res.rows.map(function (row) {
+    var nodes = st.rows.map(function (row, i) {
       var e = row.entry, twin = L.similarEntry(S.entries, e, SIMILAR_WINDOW), flags = [];
-      if (row.future) flags.push(el('p', { class: 'flag', text: 'This time has not happened yet, so it cannot be added. If the row is real, add it by hand with the right time.' }));
-      if (row.unsure) flags.push(el('p', { class: 'flag', text: 'Check: ' + row.unsure }));
-      if (row.unmatched.length) flags.push(el('p', { class: 'flag', text: 'No medicine in Settings matches ' + row.unmatched.join(', ') + '. It is kept in the note only and does not count towards totals.' }));
+      if (row.future) flags.push(el('p', { class: 'flag', text: 'This time has not happened yet, so it cannot be added. If the row is real, change it to the right time.' }));
+      if (row.fixed) flags.push(el('p', { class: 'flag info', text: 'You changed this row.' }));
+      else if (row.unsure) flags.push(el('p', { class: 'flag', text: 'Check: ' + row.unsure }));
+      if (row.unmatched.length && e.note.indexOf('Not matched to a medicine') >= 0) flags.push(el('p', { class: 'flag', text: 'No medicine in Settings matches ' + row.unmatched.join(', ') + '. It is kept in the note only and does not count towards totals.' }));
       if (twin) {
         flags.push(el('p', { class: 'flag info', text: 'Looks like a row already in your log: ' + L.fmtWhen(twin.t, now) + ', ' + (L.entryText(S.config, twin) || 'nothing recorded') + '.' }));
       }
-      var box = el('input', { type: 'checkbox', checked: !row.future && !row.unsure && !twin, disabled: row.future, onchange: refresh });
-      var line = el('div', { class: 'readrow' + (flags.length ? ' held' : ''), 'data-row': String(e.t) },
+      var box = el('input', { type: 'checkbox', checked: row.on && !row.future, disabled: row.future, onchange: function () { row.on = box.checked; refresh(); } });
+      return el('div', { class: 'readrow' + (flags.length ? ' held' : ''), 'data-row': String(e.t) },
         el('label', { class: 'check' }, box, el('span', null, el('strong', { text: L.fmtDay(e.t) + ', ' + L.fmtTime(e.t) }),
           el('span', { class: 'rowtext', text: L.entryText(S.config, e) || '(nothing recorded)' }))),
-        flags);
-      return { row: row, box: box, node: line };
+        flags,
+        el('button', { type: 'button', class: 'linkbtn', onclick: function () { changeRow(st, i); } }, 'Change this row'));
     });
-    var held = items.filter(function (it) { return !it.box.checked; }).length;
-    openSheet('Check these ' + items.length + (items.length === 1 ? ' row' : ' rows'),
-      [el('p', { text: 'Check each row against your sheet. Only ticked rows are added, and any row can be edited afterwards in the Log.' }),
+    var held = st.rows.filter(function (row) { return !row.on || row.future; }).length;
+    openSheet('Check these ' + st.rows.length + (st.rows.length === 1 ? ' row' : ' rows'),
+      [el('p', { text: 'Check each row against your sheet. Only ticked rows are added. If a row was read wrongly, change it here: Meds remembers what it got wrong.' }),
         held ? el('p', { class: 'muted small', text: held + (held === 1 ? ' row is' : ' rows are') + ' not ticked: each says why. Tick one only if it is right and not already in your log.' }) : null,
         extras,
-        el('div', { class: 'readrows' }, items.map(function (it) { return it.node; })),
+        el('div', { class: 'readrows' }, nodes),
         add],
-      [btn('Add nothing', 'plain', closeSheet)]);
+      [btn('Add nothing', 'plain', function () { closeSheet(); done(); toast('Nothing was added.'); })]);
     refresh();
+  }
+
+  function changeRow(st, i) {
+    var row = st.rows[i], form = entryFields(JSON.parse(JSON.stringify(row.entry)));
+    openSheet('Change this row',
+      [el('p', { class: 'muted small', text: 'Set it to what your sheet says.' }), form.body],
+      [btn('Back', 'plain', function () { reviewRows(st); }), btn('Save change', '', function () {
+        var e = form.collect(row.entry.id);
+        if (!e) return;
+        if (emptyEntry(e)) { toast('This row has nothing in it. Untick it instead.'); return; }
+        row.entry = e;
+        row.fixed = true;
+        row.future = e.t > Date.now();
+        row.on = !row.future;
+        reviewRows(st);
+      })]);
+  }
+
+  // The saved corrections, in words, with a way to forget any of them.
+  function showFixes() {
+    if (!S.fixes.length) { closeSheet(); render(); return; }
+    openSheet('Corrections saved on this phone',
+      [el('p', { class: 'muted small', text: 'Each one is something Meds read wrongly from a photo and you put right. They are sent with later photos.' }),
+        el('div', { class: 'readrows' }, S.fixes.map(function (f, i) {
+          return el('div', { class: 'readrow fixrow' }, el('p', { text: L.fixText(S.config, f, false) }),
+            el('button', { type: 'button', class: 'linkbtn', onclick: function () { S.fixes.splice(i, 1); save(); showFixes(); } }, 'Forget this'));
+        }))],
+      [btn('Forget all', 'danger', function () { S.fixes = []; save(); closeSheet(); render(); toast('Corrections forgotten.'); }),
+        btn('Close', '', function () { closeSheet(); render(); })]);
   }
 
   function renderSettings(main) {
@@ -945,6 +1239,7 @@
       if (!setAiKey(v)) { toast('This browser would not save the key.'); return; }
       render();
       toast('Key saved on this phone.');
+      pump();
     }
     main.appendChild(el('section', { class: 'card', 'data-card': 'photo' },
       el('p', { text: 'Photograph your handwritten sheet and Meds reads the rows for you to check. Nothing goes into the log until you have ticked it.' }),
@@ -954,6 +1249,10 @@
       el('div', { class: 'btnrow' }, btn('Save key', 'plain', saveKey),
         savedKey ? btn('Remove key', 'danger', function () { setAiKey(''); render(); toast('Key removed. Photo reading is off.'); }) : null),
       field('Notes about your handwriting', 'Anything that helps read it: how you write a digit, your abbreviations, how you lay out the sheet. Sent with each photo.', notes),
+      el('p', { 'data-fixes': String(S.fixes.length), text: (S.fixes.length
+        ? S.fixes.length + (S.fixes.length === 1 ? ' correction is' : ' corrections are') + ' saved on this phone. '
+        : 'No corrections saved yet. ') + 'When you change a row that was read from a photo, Meds keeps what was misread and what it should have been, and sends that with later photos so your writing is read better.' }),
+      S.fixes.length ? el('div', { class: 'btnrow' }, btn('Show corrections', 'plain wide', showFixes)) : null,
       savedKey ? el('div', { class: 'btnrow' }, btn('Read a photo now', 'wide', photoStart)) : null,
       el('p', { class: 'muted small', text: PHOTO_SENT })));
 
@@ -1052,10 +1351,12 @@
 
   function eraseAll() {
     openSheet('Erase everything?',
-      [el('p', { class: 'flag', text: 'This deletes all ' + S.entries.length + ' log entries and every medicine on this phone.' }),
-        el('p', { text: 'Make a backup first if you might want it back.' })],
+      [el('p', { class: 'flag', text: 'This deletes all ' + S.entries.length + ' log entries and every medicine on this phone, with any photos waiting to be read and the saved corrections.' }),
+        el('p', { text: 'Make a backup first if you might want it back. Undo brings back the log and medicines only.' })],
       [btn('Cancel', 'plain', closeSheet), btn('Erase', 'danger', function () {
         closeSheet();
+        S.fixes = [];
+        Q.slice().forEach(function (r) { qDel(r.id); });
         replaceAll(L.normaliseConfig(STARTER), [], 'erase everything');
         toast('Everything erased.', 'Undo', undo);
       })]);
@@ -1281,16 +1582,22 @@
   setInterval(function () {
     if (document.hidden) return;
     if (view === 'now' && !sheetOpen) render(); else { renderClock(); checkReminders(); }
+    pump();
   }, 20000);
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) return;
     applyWake();
     if (!sheetOpen && view !== 'settings') render(); else { renderClock(); checkReminders(); }
+    pump();
   });
   if (window.matchMedia) {
     var mq = window.matchMedia('(prefers-color-scheme: dark)');
     if (mq.addEventListener) mq.addEventListener('change', applyTheme);
   }
+
+  // Closing a sheet steps back in the browser's history. Keep the page where the app put it rather than
+  // where the browser remembers it, so a photo kept for later is in view when its sheet closes.
+  try { if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; } catch (e) { /* not available here */ }
 
   load();
   applyTheme();
@@ -1306,6 +1613,10 @@
   });
   checkLinks();
   window.addEventListener('hashchange', checkLinks);
+  // Photos kept from earlier: show them, and read any that are waiting once there is a connection.
+  qLoad().then(function () { showQueue(); pump(); });
+  window.addEventListener('online', function () { showQueue(); pump(); });
+  window.addEventListener('offline', showQueue);
 
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     // When a new version has been fetched, show it straight away instead of on the launch after next.

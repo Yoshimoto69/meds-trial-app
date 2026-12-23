@@ -420,12 +420,14 @@ test('reminders: a timetable medicine is also flagged when its own gap allows it
   assert.deepEqual(pick(L.reminders(c, log, at(13, 40), 30)), [['due', 'soon', '2:00 pm']]);
 });
 
-test('photo reading: the request names the medicines by key, today\'s date and the person\'s notes, and nothing from the log', () => {
+test('photo reading: the request names the medicines by key, when the photo was taken and the person\'s notes, and nothing from the log', () => {
   const c = L.normaliseConfig({ meds: config.meds.concat([{ id: 'gone', name: 'Removed', archived: true }]) });
   const schema = L.readSchema(c);
   assert.deepEqual(schema.properties.rows.items.properties.doses.items.properties.medicine.enum, ['pa', 'pb', 'oa', 'ob', 'lo', 'other']);
   const p = L.readPrompt(c, at(9, 5), '  my 7s have a bar  ');
-  assert.match(p.text, /Today is Tue 10 Mar 2026 \(2026-03-10\), and the time now is 09:05\./);
+  assert.match(p.text, /^The photo was taken on Tue 10 Mar 2026 \(2026-03-10\) at 09:05\./);
+  assert.match(p.system, /on or before the day the photo was taken/);
+  assert.doesNotMatch(p.text, /Corrections the person made/);
   assert.match(p.text, /- key "pa": Para A 500 mg, counted in tablets, usual doses 1 or 2/);
   assert.match(p.text, /Notes from the person about their handwriting and their sheet:\nmy 7s have a bar/);
   assert.doesNotMatch(p.text, /Removed/);
@@ -471,4 +473,73 @@ test('photo reading: a row already in the log is recognised even when the logged
   assert.equal(L.similarEntry(log, row({ oa: 1 }, at(17, 5)), 20 * MIN).t, at(16, 50));   // the nearer of two candidates
   assert.equal(L.similarEntry(log, row({}, at(8, 23)), 20 * MIN).t, at(8, 23));
   assert.equal(L.similarEntry(log, row({}, at(8, 21)), 20 * MIN), null);
+});
+
+// What came back from a photo for one row, and the row as the person then set it.
+const readRow = (row) => L.rowsFromRead({ rows: [Object.assign({ pain: '', bowels: '', note: '', unsure: '' }, row)], comment: '' }, config, at(23, 59)).rows[0];
+const fixed = (row, change) => L.normaliseEntry(Object.assign({}, row.entry, change));
+
+test('corrections: a changed row gives what was misread and what it should have been, with no dates and no notes', () => {
+  const r = readRow({ date: '2026-03-10', time: '10:15', doses: [{ medicine: 'pa', written: 'Para', qty: 1 }], pain: '6', note: 'after lunch' });
+  assert.deepEqual(r.read, { t: at(10, 15), doses: [{ id: 'pa', written: 'Para', qty: 1 }], pain: 6, bowels: null });
+  assert.deepEqual(L.corrections(r.read, r.entry), []);                                    // nothing changed, nothing learnt
+  assert.deepEqual(L.corrections(r.read, fixed(r, { note: 'something else entirely' })), []);   // notes are never kept
+
+  const c = L.corrections(r.read, fixed(r, { t: at(10, 45, -1), doses: { pa: 2 }, pain: 8, bowels: 4 }));
+  assert.deepEqual(c.map((f) => L.fixText(config, f, false)), [
+    'A row was read as 1 day later than it was written.',
+    'A time read as 10:15 am was 10:45 am.',
+    'Para A 500 mg, written "Para": the number taken was read as 1 and was 2.',
+    'A pain score read as 6 was 8.',
+    'A bowels entry of 4 was on a row and was not read.'
+  ]);
+  assert.equal(L.fixText(config, c[1], true), 'A time read as 10:15 was 10:45.');
+  assert.equal(L.fixText(config, c[2], true), 'Para A 500 mg (key "pa"), written "Para": the number taken was read as 1 and was 2.');
+  assert.ok(!/2026|03-10|lunch/.test(JSON.stringify(c)));
+});
+
+test('corrections: a name on the sheet is learnt as a medicine; doses that were missed or made up are noted', () => {
+  // One unmatched name on the row and one medicine put in: the name means that medicine.
+  const other = readRow({ date: '2026-03-10', time: '07:00', doses: [{ medicine: 'other', written: 'P.Ost', qty: 2 }] });
+  assert.deepEqual(L.corrections(other.read, fixed(other, { doses: { pb: 2 }, note: '' })).map((f) => L.fixText(config, f, true)),
+    ['The medicine written "P.Ost" is Para B 650 mg (key "pb").']);
+  // Changing only the time of that row teaches nothing about the unmatched name.
+  assert.deepEqual(L.corrections(other.read, fixed(other, { t: at(7, 30) })).map((f) => f.k), ['time']);
+  // Read as one medicine, was another, and a different number.
+  const wrong = readRow({ date: '2026-03-10', time: '07:00', doses: [{ medicine: 'pa', written: 'Pan', qty: 2 }] });
+  assert.deepEqual(L.corrections(wrong.read, fixed(wrong, { doses: { pb: 1 } })).map((f) => L.fixText(config, f, false)),
+    ['The medicine written "Pan" is Para B 650 mg.', 'Para B 650 mg, written "Pan": the number taken was read as 2 and was 1.']);
+  // A dose added to a row, and one taken off it.
+  const two = readRow({ date: '2026-03-10', time: '07:00', doses: [{ medicine: 'pa', written: 'Pan', qty: 2 }, { medicine: 'oa', written: 'Op', qty: 1 }] });
+  assert.deepEqual(L.corrections(two.read, fixed(two, { doses: { pa: 2, oa: 1, lo: 1 } })).map((f) => L.fixText(config, f, false)),
+    ['A dose of Log only was on a row and was not read.']);
+  assert.deepEqual(L.corrections(two.read, fixed(two, { doses: { pa: 2 } })).map((f) => L.fixText(config, f, false)),
+    ['"Op" was read on a row where it was not written.']);
+});
+
+test('corrections: repeats are counted, the newest come first, the list is capped, and junk is dropped', () => {
+  const t1 = { k: 'time', read: '10:15', to: '10:45' }, m1 = { k: 'med', w: 'O', m: 'pb' };
+  let list = L.addFixes([], [t1, m1], 1000);
+  list = L.addFixes(list, [{ k: 'time', read: '10:15', to: '10:45' }], 2000);
+  assert.deepEqual(list.map((f) => [f.k, f.n, f.at]), [['time', 2, 2000], ['med', 1, 1000]]);
+  assert.equal(L.fixText(config, list[0], true), 'A time read as 10:15 was 10:45. (2 times)');
+  assert.deepEqual(L.normaliseFixes([null, { k: 'nope' }, { k: 'time', read: '9:5', to: '10:00' }, { k: 'time', read: '10:00', to: '10:00' },
+    { k: 'med', w: '', m: 'pb' }, { k: 'qty', m: 'pa', read: 1, to: 1 }, { k: 'day', by: 0 }, { k: 'pain', read: '6', to: '6' }]), []);
+  let many = [];
+  for (let i = 0; i < 60; i++) many = L.addFixes(many, [{ k: 'time', read: '10:00', to: '11:' + (i < 10 ? '0' : '') + i }], i + 1);
+  assert.equal(many.length, 40);
+  assert.equal(many[0].to, '11:59');
+  // Saved in a backup and read back; a backup made before corrections existed has none.
+  const back = L.parseBackup(L.makeBackup(config, [], at(9, 0), list));
+  assert.deepEqual(back.fixes, list);
+  assert.deepEqual(L.parseBackup(JSON.stringify({ app: 'meds', config, entries: [] })).fixes, []);
+});
+
+test('corrections go with the next photo as hints, by medicine key, and leave out a medicine that has gone', () => {
+  const fixes = L.addFixes([], [{ k: 'med', w: 'O', m: 'pb' }, { k: 'time', read: '10:15', to: '10:45' }, { k: 'missed', m: 'gone' }, { k: 'qty', m: 'zz', w: 'Z', read: 1, to: 2 }], 5);
+  const c = L.normaliseConfig({ meds: config.meds.concat([{ id: 'gone', name: 'Removed', archived: true }]) });
+  const text = L.readPrompt(c, at(9, 5), '', fixes).text;
+  assert.match(text, /Corrections the person made to earlier readings of their sheets, most recent first\. [^\n]+\n- The medicine written "O" is Para B 650 mg \(key "pb"\)\.\n- A time read as 10:15 was 10:45\.\n\nTranscribe the sheet in the photo\.$/);
+  assert.doesNotMatch(text, /Removed|no longer in Settings/);
+  assert.equal(L.fixText(c, fixes[2], false), 'A dose of a medicine no longer in Settings was on a row and was not read.');
 });

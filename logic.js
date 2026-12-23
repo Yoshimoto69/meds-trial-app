@@ -512,6 +512,103 @@
     var r = importRows(payload, config);
     return { entries: r.entries.sort(function (a, b) { return a.t - b.t; }), unmatched: r.unmatched };
   }
+  /* ---------- corrections to photo readings ---------- */
+
+  // When the person changes a row that was read from a photo, the difference is kept as a small record of how
+  // their writing was misread: the misread value and the right one. No dates and no notes.
+  var FIX_KINDS = { day: 1, time: 1, qty: 1, med: 1, missed: 1, extra: 1, pain: 1, bowels: 1 };
+  var FIX_MAX = 40, FIX_SEND = 30;
+  function fixWord(v) { return String(v === null || v === undefined ? '' : v).replace(/\s+/g, ' ').trim().slice(0, 40); }
+  function normaliseFix(f) {
+    if (!f || !FIX_KINDS[f.k]) return null;
+    var o = { k: f.k, n: Math.max(1, Math.round(Number(f.n)) || 1), at: Number(f.at) > 0 ? Number(f.at) : 0 };
+    var clock = /^\d\d:\d\d$/;
+    if (f.k === 'day') { o.by = Math.round(Number(f.by)); if (!o.by || Math.abs(o.by) > 31) return null; }
+    if (f.k === 'time') { o.read = fixWord(f.read); o.to = fixWord(f.to); if (!clock.test(o.read) || !clock.test(o.to) || o.read === o.to) return null; }
+    if (f.k === 'qty') { o.m = fixWord(f.m); o.w = fixWord(f.w); o.read = Number(f.read); o.to = Number(f.to); if (!o.m || !(o.read > 0) || !(o.to > 0) || o.read === o.to) return null; }
+    if (f.k === 'med') { o.m = fixWord(f.m); o.w = fixWord(f.w); if (!o.m || !o.w) return null; }
+    if (f.k === 'missed') { o.m = fixWord(f.m); if (!o.m) return null; }
+    if (f.k === 'extra') { o.w = fixWord(f.w); if (!o.w) return null; }
+    if (f.k === 'pain' || f.k === 'bowels') {
+      o.read = f.read === null || f.read === undefined ? null : fixWord(f.read);
+      o.to = f.to === null || f.to === undefined ? null : fixWord(f.to);
+      if (o.read === o.to) return null;
+    }
+    return o;
+  }
+  function normaliseFixes(list) {
+    return (Array.isArray(list) ? list : []).map(normaliseFix).filter(Boolean).slice(0, FIX_MAX);
+  }
+  function fixKey(f) { return JSON.stringify([f.k, f.by, f.m, f.w, f.read, f.to]); }
+  // Newest first. The same correction made again is counted, not stored twice.
+  function addFixes(list, fresh, now) {
+    var out = normaliseFixes(list);
+    (fresh || []).map(normaliseFix).filter(Boolean).forEach(function (f) {
+      var same = out.filter(function (x) { return fixKey(x) === fixKey(f); })[0];
+      if (same) { same.n += 1; same.at = now; } else { f.n = 1; f.at = now; out.push(f); }
+    });
+    out.sort(function (a, b) { return b.at - a.at; });
+    return out.slice(0, FIX_MAX);
+  }
+  function wallClock(t) { var d = new Date(t), p2 = function (n) { return (n < 10 ? '0' : '') + n; }; return p2(d.getHours()) + ':' + p2(d.getMinutes()); }
+  // read: what came back from the photo for one row. entry: the row as the person confirmed it.
+  function corrections(read, entry) {
+    var out = [];
+    var days = Math.round((dayStart(entry.t, 0) - dayStart(read.t, 0)) / DAY);
+    if (days) out.push({ k: 'day', by: days });
+    if (wallClock(read.t) !== wallClock(entry.t)) out.push({ k: 'time', read: wallClock(read.t), to: wallClock(entry.t) });
+    var was = {}, loose = [], now = entry.doses || {}, gone = [], added = [];
+    (read.doses || []).forEach(function (d) {
+      if (!d.id) loose.push(d);
+      else was[d.id] = { qty: (was[d.id] ? was[d.id].qty : 0) + d.qty, written: d.written };
+    });
+    Object.keys(was).forEach(function (id) {
+      if (!(id in now)) gone.push(was[id]);
+      else if (now[id] !== was[id].qty) out.push({ k: 'qty', m: id, w: was[id].written, read: was[id].qty, to: now[id] });
+    });
+    Object.keys(now).forEach(function (id) { if (!(id in was)) added.push(id); });
+    // One name taken off and one medicine put on: the name on the sheet means that medicine.
+    var from = gone.length === 1 && !loose.length ? gone[0] : !gone.length && loose.length === 1 ? loose[0] : null;
+    if (from && added.length === 1) {
+      out.push({ k: 'med', w: from.written, m: added[0] });
+      if (from.qty !== now[added[0]]) out.push({ k: 'qty', m: added[0], w: from.written, read: from.qty, to: now[added[0]] });
+    } else {
+      added.forEach(function (id) { out.push({ k: 'missed', m: id }); });
+      gone.forEach(function (g) { out.push({ k: 'extra', w: g.written }); });
+    }
+    if (read.pain !== entry.pain) out.push({ k: 'pain', read: read.pain, to: entry.pain });
+    if (read.bowels !== entry.bowels) out.push({ k: 'bowels', read: read.bowels, to: entry.bowels });
+    return out.map(normaliseFix).filter(Boolean);
+  }
+  // One correction in words: for the person (Settings), or for the AI service (with the medicine's key).
+  // For the service, a correction about a medicine that is no longer in Settings gives ''.
+  function fixText(config, f, forService) {
+    var med = f.m ? findMed(config, f.m) : null, name = '';
+    if (f.m) {
+      if (!med || med.archived) { if (forService) return ''; name = 'a medicine no longer in Settings'; }
+      else name = medLabel(med) + (forService ? ' (key "' + med.id + '")' : '');
+    }
+    function clock(hm) {
+      if (forService) return hm;
+      var h = +hm.slice(0, 2);
+      return ((h + 11) % 12 + 1) + ':' + hm.slice(3) + (h < 12 ? ' am' : ' pm');
+    }
+    var t = '', n = Math.abs(f.by || 0);
+    if (f.k === 'day') t = 'A row was read as ' + n + (n === 1 ? ' day ' : ' days ') + (f.by < 0 ? 'later' : 'earlier') + ' than it was written.';
+    else if (f.k === 'time') t = 'A time read as ' + clock(f.read) + ' was ' + clock(f.to) + '.';
+    else if (f.k === 'qty') t = name + (f.w ? ', written "' + f.w + '"' : '') + ': the number taken was read as ' + fmtNum(f.read) + ' and was ' + fmtNum(f.to) + '.';
+    else if (f.k === 'med') t = 'The medicine written "' + f.w + '" is ' + name + '.';
+    else if (f.k === 'missed') t = 'A dose of ' + name + ' was on a row and was not read.';
+    else if (f.k === 'extra') t = '"' + f.w + '" was read on a row where it was not written.';
+    else {
+      var what = f.k === 'pain' ? 'A pain score' : 'A bowels entry';
+      t = f.read === null ? what + ' of ' + f.to + ' was on a row and was not read.'
+        : f.to === null ? what + ' was read as ' + f.read + ' where none was written.'
+          : what + ' read as ' + f.read + ' was ' + f.to + '.';
+    }
+    return t + (f.n > 1 ? ' (' + f.n + ' times)' : '');
+  }
+
 
   /* ---------- reading a photo of a handwritten sheet ----------
      The app sends the photo to an AI service with the text built here, and gets rows back in the shape of
@@ -544,7 +641,7 @@
       }
     };
   }
-  function readPrompt(config, now, notes) {
+  function readPrompt(config, now, notes, fixes) {
     var d = new Date(now), p2 = function (n) { return (n < 10 ? '0' : '') + n; };
     var today = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
     var meds = config.meds.filter(function (m) { return !m.archived; }).map(function (m) {
@@ -554,7 +651,7 @@
       'You are transcribing a photo of a handwritten medication log sheet for the person who wrote it. Each row you return is shown to them to check before it goes into the medication log on their phone, and that log is used to work out when their next dose is allowed. A wrong time or dose in it matters more than a missing row, so accuracy comes before completeness.',
       'Return one row for each handwritten line that records something taken or noted at a time. Do not invent rows, and do not fill a gap from what would be usual: transcribe what is written.',
       'When a digit, a time, a date or a medicine name is unclear, overwritten or could be read two ways, still give your best reading, and say in "unsure" exactly what is unclear and what the other reading is. Leave "unsure" empty only when you are confident of the whole row. The app holds back every row with something in "unsure" until the person has looked at it, so flagging costs little and a confident wrong reading costs a lot.',
-      'date: YYYY-MM-DD. The sheet usually gives the day as a heading or in the margin, often without the year; rows under a heading share its date. Every row is on or before today, so choose the most recent date that fits. If a row\'s date cannot be worked out, give your best reading and say so in "unsure".',
+      'date: YYYY-MM-DD. The sheet usually gives the day as a heading or in the margin, often without the year; rows under a heading share its date. Every row is on or before the day the photo was taken, so choose the most recent date that fits. If a row\'s date cannot be worked out, give your best reading and say so in "unsure".',
       'time: HH:MM on the 24-hour clock. If the sheet does not show whether a time is am or pm and the order of the rows does not settle it, say so in "unsure".',
       'doses: one item for each medicine taken in that row. "medicine" is the key of the matching medicine from the list in the message, or "other" when it matches none of them. "written" is the name as it is written on the sheet. "qty" is how many were taken (tablets, capsules, mL: the unit the list counts in), not milligrams: "2 x 500 mg" is 2. If only a total in milligrams is written, convert it only when the strength in the list makes the count certain, and otherwise say so in "unsure". A row with no medicine has an empty list.',
       'pain: a single whole number from 0 to 10 when exactly one is written for the row, as text, for example "6". Otherwise leave it empty and copy what is written about pain into "note", for example "Pain 5-6".',
@@ -562,10 +659,12 @@
       'note: any other handwritten remark on the row, copied as written. Empty if there is none.',
       'comment: one or two sentences only if something about the whole photo matters, for example that part of the sheet is cut off, blurred or in shadow, or that the photo does not show a medication log. Otherwise empty.'
     ].join('\n\n');
+    var fixLines = (fixes || []).map(function (f) { var t = fixText(config, f, true); return t ? '- ' + t : ''; }).filter(Boolean).slice(0, FIX_SEND);
     var text = [
-      'Today is ' + fmtDay(now, true) + ' (' + today + '), and the time now is ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + '.',
+      'The photo was taken on ' + fmtDay(now, true) + ' (' + today + ') at ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + '.',
       'The medicines in the app:\n' + meds.join('\n'),
       String(notes || '').trim() ? 'Notes from the person about their handwriting and their sheet:\n' + String(notes).trim() : '',
+      fixLines.length ? 'Corrections the person made to earlier readings of their sheets, most recent first. They show how this handwriting has been misread before. Use them as hints about the writing, and still transcribe what this sheet shows:\n' + fixLines.join('\n') : '',
       'Transcribe the sheet in the photo.'
     ].filter(Boolean).join('\n\n');
     return { system: system, text: text };
@@ -582,7 +681,7 @@
         skipped.push(label + ': the date or time could not be used');
         return;
       }
-      var d = {}, names = {}, bad = false;
+      var d = {}, names = {}, bad = false, readDoses = [];
       (Array.isArray(r.doses) ? r.doses : []).forEach(function (x, i) {
         x = x || {};
         var q = Number(x.qty);
@@ -591,12 +690,14 @@
         var key = med && !med.archived ? med.id : '~' + i;
         if (!med || med.archived) names[key] = String(x.written || 'unknown medicine').trim() || 'unknown medicine';
         d[key] = (d[key] || 0) + q;
+        readDoses.push({ id: med && !med.archived ? med.id : null, written: String(x.written || '').replace(/\s+/g, ' ').trim().slice(0, 40), qty: q });
       });
       if (bad) { skipped.push(label + ': a dose had no usable number'); return; }
       var wall = dm[1] + '-' + dm[2] + '-' + dm[3] + 'T' + (tm[1].length < 2 ? '0' : '') + tm[1] + ':' + tm[2];
       var got = importRows({ meds: names, entries: [{ w: wall, d: d, p: r.pain, b: r.bowels, n: String(r.note || '').trim() }] }, config);
       var entry = got.entries[0];
-      rows.push({ entry: entry, unsure: String(r.unsure || '').trim(), future: entry.t > now, unmatched: got.unmatched });
+      rows.push({ entry: entry, read: { t: entry.t, doses: readDoses, pain: entry.pain, bowels: entry.bowels },
+        unsure: String(r.unsure || '').trim(), future: entry.t > now, unmatched: got.unmatched });
     });
     rows.sort(function (a, b) { return a.entry.t - b.entry.t; });
     return { rows: rows, skipped: skipped, comment: String(output.comment || '').trim() };
@@ -706,11 +807,11 @@
   function parseBackup(text) {
     var obj = JSON.parse(text);
     if (!obj || obj.app !== 'meds' || !obj.config || !Array.isArray(obj.entries)) throw new Error('Not a Meds backup file');
-    return { config: normaliseConfig(obj.config), entries: obj.entries.map(normaliseEntry) };
+    return { config: normaliseConfig(obj.config), entries: obj.entries.map(normaliseEntry), fixes: normaliseFixes(obj.fixes) };
   }
 
-  function makeBackup(config, entries, now) {
-    return JSON.stringify({ app: 'meds', v: 1, saved: new Date(now).toISOString(), config: config, entries: entries }, null, 1);
+  function makeBackup(config, entries, now, fixes) {
+    return JSON.stringify({ app: 'meds', v: 1, saved: new Date(now).toISOString(), config: config, entries: entries, fixes: normaliseFixes(fixes) }, null, 1);
   }
 
   return {
@@ -722,7 +823,8 @@
     gapRules: gapRules, check: check, checkTogether: checkTogether, entryWarnings: entryWarnings, whenFits: whenFits, earliestNext: earliestNext,
     activeNotes: activeNotes, slots: slots, dueNow: dueNow, nextUp: nextUp,
     entryText: entryText, totalsLines: totalsLines, buildCopyText: buildCopyText,
-    reminders: reminders, parseWall: parseWall, encodeLog: encodeLog, decodeLog: decodeLog, importRows: importRows, readSchema: readSchema, readPrompt: readPrompt, rowsFromRead: rowsFromRead, similarEntry: similarEntry, mergeEntries: mergeEntries,
+    reminders: reminders, parseWall: parseWall, encodeLog: encodeLog, decodeLog: decodeLog, importRows: importRows, readSchema: readSchema, readPrompt: readPrompt, rowsFromRead: rowsFromRead, similarEntry: similarEntry,
+    normaliseFixes: normaliseFixes, addFixes: addFixes, corrections: corrections, fixText: fixText, mergeEntries: mergeEntries,
     encodeSetup: encodeSetup, decodeSetup: decodeSetup, parseBackup: parseBackup, makeBackup: makeBackup
   };
 });

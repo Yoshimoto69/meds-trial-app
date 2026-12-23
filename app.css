@@ -278,7 +278,7 @@ html[data-theme="dark"] .sheetbox.stop .warnlist li { background: #4a1512; color
 .dueline.early { color: var(--text); }
 
 /* reading a photo of a handwritten sheet */
-.photoprev canvas { display: block; max-width: 100%; max-height: 32vh; margin: 0 auto 12px; border-radius: 10px; border: 1px solid var(--line); }
+.photoprev img { display: block; max-width: 100%; max-height: 32vh; margin: 0 auto 12px; border-radius: 10px; border: 1px solid var(--line); }
 .readrows { margin: 4px 0 14px; }
 .readrow { border-bottom: 1px solid var(--line); padding: 8px 0 2px; }
 .readrow label.check { align-items: flex-start; margin-bottom: 6px; min-height: 0; font-weight: 400; }
@@ -288,3 +288,7 @@ html[data-theme="dark"] .sheetbox.stop .warnlist li { background: #4a1512; color
 .readrow .flag { margin: 0 0 8px; font-size: .95rem; }
 .readrow.held { background: transparent; }
 html[data-theme="dark"] .dueline.early { color: var(--text); }
+.linkbtn { background: none; border: 0; padding: 10px 0 12px; min-height: 44px; font: inherit; font-weight: 600; color: var(--green); text-decoration: underline; cursor: pointer; }
+html[data-theme="dark"] .linkbtn { color: var(--text); }
+.fixrow p { margin: 0; }
+.card.quiet .btnrow { margin-top: 8px; }
