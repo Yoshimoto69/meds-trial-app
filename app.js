@@ -4,7 +4,7 @@
   'use strict';
   var L = window.MedsLogic;
   var KEY = 'meds.v1';
-  var VERSION = '1.7.2';
+  var VERSION = '1.7.3';
 
   // What a fresh install starts with. Real medicines come from Settings or a setup link.
   var STARTER = { paraLimitMg: 4000, opioidGapH: null, meds: [{ id: 'example', name: 'Example medicine', doses: [1] }] };
@@ -1419,8 +1419,16 @@
     var list = el('ul', { class: 'totals' }, cfg.meds.map(function (x) {
       return el('li', null, el('span', null, el('strong', { text: L.medLabel(x) }), el('div', { class: 'muted small', text: medSummary(x) })));
     }));
+    // On a phone that already has a list, say what would change before anything is replaced.
+    var first = S.config.meds.length === 1 && S.config.meds[0].id === 'example' && !S.entries.length;
+    var changes = first ? null : L.configChanges(S.config, cfg);
+    var diff = !changes ? null : el('div', { 'data-changes': String(changes.length) },
+      el('h3', { class: 'sub', text: changes.length ? 'What changes' : 'Nothing changes' }),
+      changes.length ? el('ul', { class: 'changes' }, changes.map(function (c) { return el('li', { class: c.kind, text: c.text }); }))
+        : el('p', { class: 'small', text: 'This is the same list that is already in Settings.' }),
+      el('h3', { class: 'sub', text: 'The whole list' }));
     openSheet('Load this medicine list?',
-      [list,
+      [diff, list,
         el('p', { class: 'small' }, 'Paracetamol limit in 24 h: ', cfg.paraLimitMg === null ? notSet() : L.fmtNum(cfg.paraLimitMg) + ' mg'),
         el('p', { class: 'small' }, 'Gap between opioids: ', cfg.opioidGapH === null ? notSet() : L.fmtNum(cfg.opioidGapH) + ' h'),
         el('p', { class: 'muted small', text: 'This replaces the medicines in Settings. Your log is kept.' })],

@@ -300,3 +300,7 @@ html[data-theme="dark"] .dueline.early { color: var(--text); }
 html[data-theme="dark"] .linkbtn { color: var(--text); }
 .fixrow p { margin: 0; }
 .card.quiet .btnrow { margin-top: 8px; }
+
+.changes { margin: 0 0 6px; padding: 0; list-style: none; }
+.changes li { padding: 8px 10px; margin: 6px 0; border-radius: 10px; background: var(--bg); border-left: 5px solid var(--green); font-weight: 600; }
+.changes li.remove { border-left-color: var(--red, #b3261e); }

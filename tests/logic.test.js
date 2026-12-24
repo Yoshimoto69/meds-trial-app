@@ -556,3 +556,35 @@ test('corrections go with the next photo as hints, by medicine key, and leave ou
   assert.doesNotMatch(text, /Removed|no longer in Settings/);
   assert.equal(L.fixText(c, fixes[2], false), 'A dose of a medicine no longer in Settings was on a row and was not read.');
 });
+
+test('loading a new list says what would change, and nothing else', () => {
+  const cur = L.normaliseConfig({ paraLimitMg: 4000, opioidGapH: null, meds: [
+    { id: 'a', name: 'Alpha', strength: '200 mg', doses: [1, 2], times: ['08:00', '14:00'] },
+    { id: 'b', name: 'Beta Old', strength: '665 mg', doses: [2], minGapH: 6, maxPer24: 6, paraMg: 665 },
+    { id: 'gone', name: 'Gone', doses: [1] },
+    { id: 'shelved', name: 'Shelved', doses: [1], archived: true }] });
+  assert.deepEqual(L.configChanges(cur, cur), []);
+  assert.deepEqual(L.configChanges(cur, JSON.parse(JSON.stringify(cur))), []);
+  const next = JSON.parse(JSON.stringify(cur));
+  next.meds[0].minGapH = 4; next.meds[0].maxPer24 = 6; next.meds[0].unit = 'capsule'; next.meds[0].times = ['08:00'];
+  next.meds[1].name = 'Beta New';
+  next.meds.splice(2, 1);
+  next.meds[2].archived = false;
+  next.meds.push({ id: 'n', name: 'Newcomer', strength: '5 mg', doses: [1] });
+  next.paraLimitMg = null;
+  const lines = L.configChanges(cur, next).map((c) => c.text);
+  assert.deepEqual(lines, [
+    'Alpha 200 mg: counted in was "tablet", now "capsule".',
+    'Alpha 200 mg: set times was 8:00 am, 2:00 pm, now 8:00 am.',
+    'Alpha 200 mg: minimum gap was not set, now 4 h.',
+    'Alpha 200 mg: limit in 24 hours was not set, now 6.',
+    'Beta Old 665 mg: name was "Beta Old", now "Beta New".',
+    'Shelved comes back into the list.',
+    'New medicine: Newcomer 5 mg.',
+    'Removed: Gone.',
+    'Paracetamol limit in 24 hours: was 4,000 mg, now not set.']);
+  // A limit taken away is said as plainly as one added.
+  const back = L.configChanges(next, cur).map((c) => c.text);
+  assert.ok(back.includes('Alpha 200 mg: minimum gap was 4 h, now not set.'));
+  assert.ok(back.includes('Removed: Newcomer 5 mg.'));
+});

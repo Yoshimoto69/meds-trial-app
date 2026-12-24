@@ -798,6 +798,46 @@
     return new TextDecoder().decode(bytes);
   }
 
+  // What loading a new medicine list would change, as lines to read before agreeing to it.
+  // Medicines are matched by their key, so a renamed medicine is a change and not a removal.
+  function configChanges(cur, next) {
+    cur = normaliseConfig(cur); next = normaliseConfig(next);
+    var out = [];
+    function hm(s) { var m = s.split(':'); return fmtTime(new Date(2000, 0, 1, +m[0], +m[1]).getTime()); }
+    function text(v) { return v ? '"' + v + '"' : 'blank'; }
+    function hours(v) { return v === null ? 'not set' : fmtNum(v) + ' h'; }
+    function mg(v) { return v === null ? 'not set' : fmtNum(v) + ' mg'; }
+    var fields = [
+      ['name', 'name', text], ['strength', 'strength', text], ['unit', 'counted in', text],
+      ['doses', 'dose buttons', function (d) { return d.map(fmtNum).join(', '); }],
+      ['usual', 'usual dose', function (v) { return v === null ? 'choose each time' : fmtNum(v); }],
+      ['times', 'set times', function (t) { return t.length ? t.map(hm).join(', ') : 'as needed'; }],
+      ['minGapH', 'minimum gap', hours],
+      ['maxPer24', 'limit in 24 hours', function (v) { return v === null ? 'not set' : fmtNum(v); }],
+      ['paraMg', 'paracetamol in each one', function (v) { return v === null ? 'none' : fmtNum(v) + ' mg'; }],
+      ['opioid', 'counted as an opioid', function (v) { return v ? 'yes' : 'no'; }],
+      ['activeH', 'stays active for', function (v) { return v === null ? 'no wait' : fmtNum(v) + ' h'; }],
+      ['caution', 'caution note', text],
+      ['remind', 'reminders', function (v) { return v ? 'on' : 'off'; }]];
+    next.meds.forEach(function (n) {
+      if (n.archived) return;
+      var c = findMed(cur, n.id);
+      if (!c) { out.push({ kind: 'add', id: n.id, text: 'New medicine: ' + medLabel(n) + '.' }); return; }
+      if (c.archived) out.push({ kind: 'add', id: n.id, text: medLabel(c) + ' comes back into the list.' });
+      fields.forEach(function (f) {
+        var was = f[2](c[f[0]]), now = f[2](n[f[0]]);
+        if (was !== now) out.push({ kind: 'change', id: n.id, field: f[0], text: medLabel(c) + ': ' + f[1] + ' was ' + was + ', now ' + now + '.' });
+      });
+    });
+    cur.meds.forEach(function (c) {
+      var n = findMed(next, c.id);
+      if (!c.archived && (!n || n.archived)) out.push({ kind: 'remove', id: c.id, text: 'Removed: ' + medLabel(c) + '.' });
+    });
+    if (cur.paraLimitMg !== next.paraLimitMg) out.push({ kind: 'change', field: 'paraLimitMg', text: 'Paracetamol limit in 24 hours: was ' + mg(cur.paraLimitMg) + ', now ' + mg(next.paraLimitMg) + '.' });
+    if (cur.opioidGapH !== next.opioidGapH) out.push({ kind: 'change', field: 'opioidGapH', text: 'Gap between two different opioids: was ' + hours(cur.opioidGapH) + ', now ' + hours(next.opioidGapH) + '.' });
+    return out;
+  }
+
   function encodeSetup(config) { return b64uEncode(JSON.stringify(normaliseConfig(config))); }
 
   function decodeSetup(s) {
@@ -827,6 +867,6 @@
     entryText: entryText, totalsLines: totalsLines, buildCopyText: buildCopyText,
     reminders: reminders, parseWall: parseWall, encodeLog: encodeLog, decodeLog: decodeLog, importRows: importRows, readSchema: readSchema, readPrompt: readPrompt, rowsFromRead: rowsFromRead, similarEntry: similarEntry,
     normaliseFixes: normaliseFixes, addFixes: addFixes, corrections: corrections, fixText: fixText, mergeEntries: mergeEntries,
-    encodeSetup: encodeSetup, decodeSetup: decodeSetup, parseBackup: parseBackup, makeBackup: makeBackup
+    configChanges: configChanges, encodeSetup: encodeSetup, decodeSetup: decodeSetup, parseBackup: parseBackup, makeBackup: makeBackup
   };
 });
